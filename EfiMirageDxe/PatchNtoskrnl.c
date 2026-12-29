@@ -89,10 +89,10 @@ STATIC CONST UINT8 SeCodeIntegrityQueryInformationPatchTemplate[] = {
 
 //
 // Signature for the SystemIsolatedUserModeInformation (0xA5) case in nt!ExpQuerySystemInformation.
-// The case reports 16 bytes and rejects every other length; the replacement below reproduces both.
-//
+// The compiler moves the returned-length local when it changes the function's stack frame.
+// Leave the kernel's buffer-length and error handling intact; only replace the success path.
 STATIC CONST UINT8 SigIsolatedUserModeQueryCase[] = {
-	0xC7, 0x44, 0x24, 0x34, 0x10, 0x00, 0x00, 0x00,		// mov dword ptr [rsp+0x34], 0x10
+	0xC7, 0x44, 0x24, 0xCC, 0x10, 0x00, 0x00, 0x00,		// mov dword ptr [rsp+local], 0x10
 	0x41, 0x83, 0xFE, 0x10,								// cmp r14d, 0x10
 	0x74, 0xCC,											// je case body
 	0x4D, 0x85, 0xFF,									// test r15, r15
@@ -101,34 +101,26 @@ STATIC CONST UINT8 SigIsolatedUserModeQueryCase[] = {
 	0xE9, 0xCC, 0xCC, 0xCC, 0xCC							// jmp buffer too small
 };
 
-// Distance from the case above to the function epilogue in the builds this signature matches.
-#define ISOLATED_USER_MODE_EPILOGUE_OFFSET 0x1438
+// The success path ends by copying its 16-byte local to the caller and jumping to the shared
+// status/returned-length handler. Its local moves with the stack frame; that handler moves too.
+STATIC CONST UINT8 SigIsolatedUserModeQueryTail[] = {
+	0x0F, 0x28, 0x84, 0x24, 0xCC, 0xCC, 0xCC, 0xCC,	// movaps xmm0, [rsp+local]
+	0xF3, 0x0F, 0x7F, 0x07,							// movdqu [rdi], xmm0
+	0xE9, 0xCC, 0xCC, 0xCC, 0xCC						// jmp shared handler
+};
 
-// Replacement for the case. r14d = caller's buffer size, r15 = returned length, rdi = buffer.
-// The struct is the measured Windows 11 value with Secure Kernel + HVCI + strict mode + firmware
-// page protection + VBS key flags set; bytes 4..15 stay zero, as they do on a real system.
 STATIC BOOLEAN gVbsQueryPatched = FALSE;
 
+// rdi = caller's buffer. The original case still sets the returned length and status.
+// Only the success branch writes the measured Windows 11 Secure Kernel/HVCI flags.
 STATIC CONST UINT8 IsolatedUserModeStub[] = {
-	0x41, 0x83, 0xFE, 0x10,								// cmp r14d, 0x10
-	0x74, 0x16,											// je .ok
-	0x4D, 0x85, 0xFF,									// test r15, r15
-	0x74, 0x07,											// je .short
-	0x41, 0xC7, 0x07, 0x10, 0x00, 0x00, 0x00,			// mov dword ptr [r15], 0x10
-	0xB8, 0x04, 0x00, 0x00, 0xC0,						// mov eax, 0xC0000004
-	0xE9, 0x1C, 0x14, 0x00, 0x00,						// jmp epilogue
-	// .ok
-	0x48, 0xB8, 0x37, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,	// mov rax, 0x0000000000011037
+	0xB8, 0x37, 0x10, 0x01, 0x00,						// mov eax, 0x00011037
 	0x48, 0x89, 0x07,									// mov qword ptr [rdi], rax
-	0x48, 0xC7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00,		// mov qword ptr [rdi+8], 0
-	0x4D, 0x85, 0xFF,									// test r15, r15
-	0x74, 0x07,											// je .done
-	0x41, 0xC7, 0x07, 0x10, 0x00, 0x00, 0x00,			// mov dword ptr [r15], 0x10
-	// .done
 	0x33, 0xC0,											// xor eax, eax
-	0xE9, 0xF4, 0x13, 0x00, 0x00						// jmp epilogue
+	0x48, 0x89, 0x47, 0x08,							// mov qword ptr [rdi+8], rax
+	0xE9, 0x00, 0x00, 0x00, 0x00						// jmp original shared handler
 };
-#define ISOLATED_USER_MODE_VALUE_OFFSET 30
+#define ISOLATED_USER_MODE_VALUE_OFFSET 1
 
 //
 // The SystemHypervisorInformation query (0x5B) copies a byte that is 0x04 on a machine where VBS
@@ -208,9 +200,9 @@ STATIC CONST UINT8 DmaStub[] = {
 
 // msinfo32 and the Windows Security UI ask for SystemDmaGuardPolicyInformation (0xCA) and treat
 // a first byte of 1 as "Kernel DMA Protection: On". The query copies the helper's result byte;
-// the load is replaced with an immediate so every caller sees 1.
+// the load is replaced with an immediate so every caller sees 1, regardless of its stack offset.
 STATIC CONST UINT8 SigDmaGuardPolicyByte[] = {
-	0x8A, 0x84, 0x24, 0xE0, 0x01, 0x00, 0x00,		// mov al, [rsp+0x1E0]
+	0x8A, 0x84, 0x24, 0xCC, 0xCC, 0xCC, 0xCC,	// mov al, [rsp+local]
 	0x88, 0x07,										// mov [rdi], al
 	0xE9											// jmp ...
 };
@@ -343,31 +335,44 @@ FakeIsolatedUserModeInformation(
 	if (PageSection == NULL)
 		return EFI_NOT_FOUND;
 
+	CONST UINT8* Base = ImageBase + PageSection->VirtualAddress;
+	CONST UINT32 Size = PageSection->SizeOfRawData;
 	VOID* Found = NULL;
-	CONST EFI_STATUS Status = FindPattern(SigIsolatedUserModeQueryCase,
-										0xCC,
-										sizeof(SigIsolatedUserModeQueryCase),
-										ImageBase + PageSection->VirtualAddress,
-										PageSection->SizeOfRawData,
-										&Found);
+	CONST EFI_STATUS Status = FindPattern(SigIsolatedUserModeQueryCase, 0xCC,
+										sizeof(SigIsolatedUserModeQueryCase), Base, Size, &Found);
 	if (EFI_ERROR(Status))
 		return Status;
 
-	// Verify the jump distance this stub hardcodes: the epilogue must still start with the
-	// stack cookie reload, otherwise a build with a different layout would be patched blindly.
 	CONST UINT8* CaseStart = (UINT8*)Found;
-	CONST UINT8 EpiloguePrefix[] = { 0x48, 0x8B, 0x8C, 0x24, 0xA8, 0x03, 0x00, 0x00 };
-	if (CompareMem(CaseStart + ISOLATED_USER_MODE_EPILOGUE_OFFSET, EpiloguePrefix, sizeof(EpiloguePrefix)) != 0)
+	CONST UINTN CaseOffset = (UINTN)(CaseStart - Base);
+	if ((INT8)CaseStart[13] < 0)
+		return EFI_UNSUPPORTED;
+	CONST UINTN SuccessOffset = CaseOffset + 14 + CaseStart[13];
+	if (SuccessOffset < CaseOffset + sizeof(SigIsolatedUserModeQueryCase) ||
+		SuccessOffset > Size || sizeof(IsolatedUserModeStub) > Size - SuccessOffset)
+		return EFI_UNSUPPORTED;
+	UINT8* Success = (UINT8*)Base + SuccessOffset;
+
+	VOID* TailFound = NULL;
+	CONST UINT32 SearchSize = (UINT32)MIN((UINTN)0x200, Size - SuccessOffset);
+	if (SearchSize <= sizeof(SigIsolatedUserModeQueryTail))
+		return EFI_NOT_FOUND;
+	CONST EFI_STATUS TailStatus = FindPattern(SigIsolatedUserModeQueryTail, 0xCC,
+										sizeof(SigIsolatedUserModeQueryTail), Success, SearchSize, &TailFound);
+	if (EFI_ERROR(TailStatus))
+		return TailStatus;
+	if ((UINT8*)TailFound < Success + sizeof(IsolatedUserModeStub))
 		return EFI_UNSUPPORTED;
 
 	UINT8 Stub[sizeof(IsolatedUserModeStub)];
 	CopyMem(Stub, IsolatedUserModeStub, sizeof(Stub));
 	CONST UINT32 Value = Mode == 2 ? 0x00011033 : 0x00011037;	// audit clears HvciStrictMode
 	CopyMem(Stub + ISOLATED_USER_MODE_VALUE_OFFSET, &Value, sizeof(Value));
-
-	CopyWpMem((VOID*)CaseStart, Stub, sizeof(Stub));
+	CONST INT32 JumpRel = (INT32)((UINT8*)TailFound + 12 - (Success + sizeof(Stub)));
+	CopyMem(Stub + sizeof(Stub) - sizeof(JumpRel), &JumpRel, sizeof(JumpRel));
+	CopyWpMem(Success, Stub, sizeof(Stub));
 	PRINT_KERNEL_PATCH_MSG(L"    Patched ExpQuerySystemInformation(A5) [RVA: 0x%X].\r\n",
-		(UINT32)(CaseStart - ImageBase));
+		(UINT32)(Success - ImageBase));
 	return EFI_SUCCESS;
 }
 

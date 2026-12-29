@@ -8,3 +8,4 @@ check_submodules "$ROOT" EfiMirageDxe/Zydis --recursive
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$ROOT/scripts/test/test-loader.py"
 python3 "$ROOT/scripts/test/test-driver-lifecycle.py"
+python3 "$ROOT/scripts/test/test-kernel-queries.py"

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-29
+
+### Fixed
+
+- VBS/HVCI and Kernel DMA Protection reports on Windows 11 builds with different kernel layouts.
+
 ## [2.2.1] - 2026-11-20
 
 ### Changed

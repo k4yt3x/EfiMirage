@@ -138,3 +138,5 @@ not revert DeviceGuard configuration written by previous `-a` runs. A boot-start
 With VBS emulation on, the output should match a real memory-integrity machine for its VBS
 queries and WMI, and differ for the process list and CPUID. Check msinfo32 for the `0xCA` DMA
 policy report. `g_CiOptions` differs until `-a` runs. `EfiDSEFix -v` reports VBS state compactly.
+On a new Windows build, check the startup log for successful `A5` and `0xA9` patches: a warning
+means that reported state may be incomplete even when emulation is configured on.
