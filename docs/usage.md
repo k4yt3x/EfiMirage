@@ -62,10 +62,8 @@ EasyUEFI (Windows), or similar.
    Shell](https://github.com/tianocore/edk2/blob/edk2-stable201903/ShellBinPkg/UefiShell/X64/Shell.efi?raw=true)
    and add a UEFI driver entry: `bcfg driver add 0 EfiMirageDxe.efi "EfiMirageDxe"`.
 4. Windows should now boot, and you should see EfiMirage messages during boot.
-   To configure without the `HOME` prompt, place `\EFI\EfiMirage\EfiMirage.cfg` on the same
-   volume (see [Secure Boot emulation](secureboot.md) and [VBS emulation](vbs.md)). The loader reads it; a driver that is
-   installed as a firmware driver entry and never goes through the loader uses the compiled-in
-   defaults instead.
+   A firmware driver entry does not run the loader: it uses the compiled-in settings instead
+   of `EfiMirage.cfg` or the `HOME` configuration prompt.
 5. If you booted with the `SetVariable` hook (the default), run `EfiDSEFix.exe -d` from an
    Administrator command prompt after boot to disable DSE, or run `EfiDSEFix.exe` to see the full
    list of options.

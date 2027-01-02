@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class LoaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        scratch = ROOT / ".scratch"
+        scratch = ROOT / ".local"
         scratch.mkdir(exist_ok=True)
         temporary = tempfile.TemporaryDirectory(prefix="loader-test-", dir=scratch)
         cls.addClassCleanup(temporary.cleanup)
@@ -38,7 +38,8 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_configuration_encodings_and_exact_limit(self):
-        for name in ("ascii", "utf8-bom", "utf16", "utf16-bom", "exact-limit", "utf16-exact-limit"):
+        for name in ("ascii", "utf8-bom", "utf16", "utf16-bom", "utf16-nonascii-comment",
+                     "vbs-boolean", "exact-limit", "utf16-exact-limit"):
             with self.subTest(name=name):
                 self.run_case(name)
 
@@ -47,8 +48,30 @@ class LoaderTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.run_case(name)
 
+    def test_malformed_wide_encodings_are_rejected_unchanged(self):
+        for name in ("utf16-odd", "utf16-be"):
+            with self.subTest(name=name):
+                self.run_case(name)
+
+    def test_driver_location_prefers_own_volume_then_falls_back(self):
+        for name in ("locate-own", "locate-other"):
+            with self.subTest(name=name):
+                self.run_case(name)
+
+    def test_failed_boot_attempt_releases_watchdog_and_bootcurrent(self):
+        for name in ("boot-start-error", "boot-info-error"):
+            with self.subTest(name=name):
+                self.run_case(name)
+
+    def test_failed_driver_start_does_not_unload_an_already_destroyed_image(self):
+        self.run_case("driver-start-error")
+
+    def test_timeout_responds_to_key_without_waiting_for_full_delay(self):
+        self.run_case("timer")
+        self.run_case("timer-not-ready")
+
     def test_configuration_missing_and_read_error(self):
-        for name in ("missing", "read-error"):
+        for name in ("missing", "read-error", "directory"):
             with self.subTest(name=name):
                 self.run_case(name)
 

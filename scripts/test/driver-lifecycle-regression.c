@@ -8,6 +8,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "EfiMirageDxe.c"
+#include "SecureBoot.c"
 #pragma GCC diagnostic pop
 
 static unsigned Failures;
@@ -39,12 +40,15 @@ static struct {
 } ExitEvent, VirtualEvent;
 static UINTN Uninstalls, SetVariableCalls, BootPatches, Classifications, HandleQueries;
 static UINT32 StateFlags;
-static BOOLEAN SecureBootInstalled, FailVirtualEvent, FailStateDelete, FailStateWrite;
-static UINTN SecureBootUninstalls, Conversions;
+static BOOLEAN FailVirtualEvent, FailStateDelete, FailStateWrite;
+static BOOLEAN VersionInstalled, DriverInstalled, FailDriverInstall;
+static BOOLEAN MissingLoadImage, MissingStartImage, MissingSetVariable, MissingGetVariable;
+static UINTN Conversions;
 static jmp_buf BootExit, ResetExit;
 static BOOLEAN ResetCalled;
 static CHAR16 ExitMessage[] = L"mock image exit";
 static CHAR16 ProbeName[] = EFIMIRAGE_BACKDOOR_VARIABLE_NAME;
+static CHAR16 ProbeNameSuffix[] = EFIMIRAGE_BACKDOOR_VARIABLE_NAME L"Other";
 static UINTN ExpectedAttributes = 0x1234;
 
 typedef enum { Return, ExitBoot, NestedReturn, NestedExit, UnloadInFlight } ACTION;
@@ -71,6 +75,14 @@ VOID* EFIAPI SetMem64(VOID* Buffer, UINTN Length, UINT64 Value)
 	return memset(Buffer, 0, Length);
 }
 
+UINTN EFIAPI StrLen(CONST CHAR16* Text)
+{
+	UINTN Length = 0;
+	while (Text[Length] != 0)
+		++Length;
+	return Length;
+}
+
 BOOLEAN EFIAPI CompareGuid(CONST GUID* Left, CONST GUID* Right)
 {
 	return memcmp(Left, Right, sizeof(*Left)) == 0;
@@ -89,7 +101,10 @@ INTN EFIAPI StrnCmp(CONST CHAR16* Left, CONST CHAR16* Right, UINTN Length)
 }
 
 UINTN EFIAPI AsmReadCr0(VOID) { return 0; }
+UINTN EFIAPI AsmReadCr4(VOID) { return 0; }
 UINTN EFIAPI AsmWriteCr0(UINTN Value) { CHECK(FALSE); return Value; }
+VOID EFIAPI AsmDisableCet(VOID) { CHECK(FALSE); }
+VOID EFIAPI AsmEnableCet(VOID) { CHECK(FALSE); }
 VOID* EFIAPI InterlockedCompareExchangePointer(VOID* volatile* Value, VOID* Compare, VOID* Exchange)
 {
 	VOID* Previous = *Value;
@@ -151,10 +166,6 @@ EFI_STATUS EFIAPI PatchBootManager(INPUT_FILETYPE Type, CONST VOID* Base, UINTN 
 	return EFI_SUCCESS;
 }
 
-EFI_STATUS EFIAPI InstallSecureBootHook(VOID) { SecureBootInstalled = TRUE; return EFI_SUCCESS; }
-VOID EFIAPI UninstallSecureBootHook(VOID) { SecureBootInstalled = FALSE; ++SecureBootUninstalls; }
-VOID EFIAPI SecureBootConvertRuntimePointers(VOID) { }
-
 static EFI_TPL EFIAPI MockRaiseTpl(EFI_TPL Tpl) { CHECK(Tpl == TPL_HIGH_LEVEL); return TPL_APPLICATION; }
 static VOID EFIAPI MockRestoreTpl(EFI_TPL Tpl) { CHECK(Tpl == TPL_APPLICATION); }
 static EFI_STATUS EFIAPI MockCrc(VOID* Data, UINTN Size, UINT32* Crc)
@@ -208,7 +219,8 @@ static EFI_STATUS EFIAPI MockOpen(EFI_HANDLE Handle, EFI_GUID* Protocol, VOID** 
 }
 static EFI_STATUS EFIAPI MockInstallMultiple(EFI_HANDLE* Handle, ...)
 {
-	CHECK(*Handle == gImageHandle);
+	CHECK(*Handle == gImageHandle && !VersionInstalled);
+	VersionInstalled = TRUE;
 	return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI MockInstall(EFI_HANDLE* Handle, EFI_GUID* Protocol,
@@ -216,11 +228,27 @@ static EFI_STATUS EFIAPI MockInstall(EFI_HANDLE* Handle, EFI_GUID* Protocol,
 {
 	CHECK(*Handle == gImageHandle && Protocol == &gEfiMirageDriverProtocolGuid);
 	CHECK(Type == EFI_NATIVE_INTERFACE && Interface == &gEfiMirageDriverProtocol);
+	if (FailDriverInstall)
+		return EFI_OUT_OF_RESOURCES;
+	DriverInstalled = TRUE;
 	return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI MockUninstall(EFI_HANDLE Handle, ...)
+static EFI_STATUS EFIAPI MockUninstallOne(EFI_HANDLE Handle, EFI_GUID* Protocol, VOID* Interface)
 {
 	CHECK(Handle == gImageHandle);
+	if (Protocol == &gEfiMirageDriverProtocolGuid)
+	{
+		CHECK(Interface == &gEfiMirageDriverProtocol);
+		if (!DriverInstalled) return EFI_INVALID_PARAMETER;
+		DriverInstalled = FALSE;
+	}
+	else
+	{
+		CHECK(Protocol == &gEfiDriverSupportedEfiVersionProtocolGuid);
+		CHECK(Interface == &gEfiMirageSupportedEfiVersion);
+		if (!VersionInstalled) return EFI_INVALID_PARAMETER;
+		VersionInstalled = FALSE;
+	}
 	++Uninstalls;
 	return EFI_SUCCESS;
 }
@@ -272,6 +300,20 @@ static VOID EFIAPI MockReset(EFI_RESET_TYPE Type, EFI_STATUS Status, UINTN Size,
 static EFI_STATUS EFIAPI MockGetVariable(CHAR16* Name, EFI_GUID* Guid, UINT32* Attributes,
 	UINTN* Size, VOID* Data)
 {
+	if (CompareGuid(Guid, &mMicrosoftVendorGuid))
+	{
+		CHECK(Size != NULL);
+		if (Size == NULL) return EFI_INVALID_PARAMETER;
+		CONST CHAR16 Prefix[] = L"VbsPolicyDisabled";
+		CHECK(StrnCmp(Name, Prefix, ARRAY_SIZE(Prefix) - 1) == 0);
+		if (*Size < sizeof(UINT8)) { *Size = sizeof(UINT8); return EFI_BUFFER_TOO_SMALL; }
+		CHECK(Data != NULL);
+		if (Data == NULL) return EFI_INVALID_PARAMETER;
+		*(UINT8*)Data = 1;
+		*Size = sizeof(UINT8);
+		if (Attributes != NULL) *Attributes = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS;
+		return EFI_SUCCESS;
+	}
 	CONST CHAR16 StateName[] = EFIMIRAGE_STATE_VARIABLE_NAME;
 	CONST EFI_GUID StateGuid = EFIMIRAGE_STATE_VARIABLE_GUID;
 	CHECK(StrnCmp(Name, StateName, sizeof(StateName) / sizeof(CHAR16)) == 0);
@@ -317,7 +359,7 @@ static EFI_STATUS EFIAPI MockSetVariable(CHAR16* Name, EFI_GUID* Guid, UINT32 At
 		return EFI_SUCCESS;
 	}
 
-	CHECK(Name == ProbeName && Guid == EFIMIRAGE_BACKDOOR_VARIABLE_GUID);
+	CHECK((Name == ProbeName || Name == ProbeNameSuffix) && Guid == EFIMIRAGE_BACKDOOR_VARIABLE_GUID);
 	CHECK(Attributes == ExpectedAttributes && Size == 0 && Data == NULL);
 	++SetVariableCalls;
 	return EFI_WRITE_PROTECTED;
@@ -371,7 +413,7 @@ static EFI_STATUS EFIAPI MockStart(EFI_HANDLE Handle, UINTN* Size, CHAR16** Data
 		CHECK(EfiMirageUnload(gImageHandle) == EFI_ACCESS_DENIED);
 		CHECK(Uninstalls == 0 && !ExitEvent.Closed && !VirtualEvent.Closed);
 		CHECK(BootServices.StartImage == HookedStartImage && RuntimeServices.SetVariable == HookedSetVariable);
-		CHECK(SecureBootInstalled);
+		CHECK((RuntimeServices.GetVariable == HookedGetVariable));
 		EFIMIRAGE_CONFIGURATION_DATA Config = gDriverConfig;
 		Config.WaitForKeyPress = TRUE;
 		CHECK(DriverConfigure(&Config) == EFI_SUCCESS);
@@ -423,24 +465,26 @@ static void Initialize(EFIMIRAGE_DSE_BYPASS_TYPE Mode, BOOLEAN Fake)
 	BootServices.OpenProtocol = MockOpen;
 	BootServices.InstallMultipleProtocolInterfaces = MockInstallMultiple;
 	BootServices.InstallProtocolInterface = MockInstall;
-	BootServices.UninstallMultipleProtocolInterfaces = MockUninstall;
+	BootServices.UninstallProtocolInterface = MockUninstallOne;
 	BootServices.CreateEventEx = MockCreateEvent;
 	BootServices.CloseEvent = MockCloseEvent;
-	BootServices.LoadImage = MockLoad;
-	BootServices.StartImage = MockStart;
-	RuntimeServices.SetVariable = MockSetVariable;
-	RuntimeServices.GetVariable = MockGetVariable;
+	BootServices.LoadImage = MissingLoadImage ? NULL : MockLoad;
+	BootServices.StartImage = MissingStartImage ? NULL : MockStart;
+	RuntimeServices.SetVariable = MissingSetVariable ? NULL : MockSetVariable;
+	RuntimeServices.GetVariable = MissingGetVariable ? NULL : MockGetVariable;
 	RuntimeServices.ConvertPointer = MockConvertPointer;
 	RuntimeServices.ResetSystem = MockReset;
 	SystemTable.ConOut = &Console;
 	Console.SetAttribute = MockAttribute;
 	Console.EnableCursor = MockCursor;
 	EFI_STATUS Status = EfiMirageInitialize(gImageHandle, &SystemTable);
-	CHECK(Status == (FailVirtualEvent ? EFI_OUT_OF_RESOURCES : EFI_SUCCESS));
-	if (FailVirtualEvent)
+	CHECK(Status == (MissingLoadImage || MissingStartImage || MissingSetVariable || MissingGetVariable
+		? EFI_UNSUPPORTED : (FailVirtualEvent || FailDriverInstall ? EFI_OUT_OF_RESOURCES : EFI_SUCCESS)));
+	if (MissingLoadImage || MissingStartImage || MissingSetVariable || MissingGetVariable ||
+		FailVirtualEvent || FailDriverInstall)
 		return;
 	CHECK(BootServices.LoadImage == HookedLoadImage && BootServices.StartImage == HookedStartImage);
-	CHECK(RuntimeServices.SetVariable == HookedSetVariable && SecureBootInstalled);
+	CHECK(RuntimeServices.SetVariable == HookedSetVariable && (RuntimeServices.GetVariable == HookedGetVariable));
 	CHECK(ExitEvent.Notify == ExitBootServicesEvent && VirtualEvent.Notify == SetVirtualAddressMapEvent);
 	EFIMIRAGE_CONFIGURATION_DATA Config = gDriverConfig;
 	Config.DseBypassMethod = Mode;
@@ -451,13 +495,14 @@ static void Initialize(EFIMIRAGE_DSE_BYPASS_TYPE Mode, BOOLEAN Fake)
 static void CheckUnloaded(void)
 {
 	CHECK(BootServices.StartImage == MockStart && BootServices.LoadImage == MockLoad);
-	CHECK(RuntimeServices.SetVariable == MockSetVariable && !SecureBootInstalled);
-	CHECK(Uninstalls == 1 && ExitEvent.Closed);
+	CHECK(RuntimeServices.SetVariable == MockSetVariable && !(RuntimeServices.GetVariable == HookedGetVariable));
+	CHECK(Uninstalls == (FailDriverInstall ? 1 : 2) && ExitEvent.Closed);
+	CHECK(!VersionInstalled && !DriverInstalled);
 	CHECK(FailVirtualEvent || VirtualEvent.Closed);
 	CHECK(gEfiExitBootServicesEvent == NULL && gEfiVirtualNotifyEvent == NULL);
 }
 
-static void CheckBootExit(MOCK_IMAGE* Image, BOOLEAN Keep, BOOLEAN Fake)
+static void CheckBootExit(MOCK_IMAGE* Image, BOOLEAN Keep, BOOLEAN Fake, BOOLEAN KeepVbs)
 {
 	if (setjmp(BootExit) == 0)
 	{
@@ -469,17 +514,50 @@ static void CheckBootExit(MOCK_IMAGE* Image, BOOLEAN Keep, BOOLEAN Fake)
 	}
 	CHECK(gBS == NULL && gEfiAtRuntime && ExitEvent.Closed);
 	CHECK(RuntimeServices.SetVariable == (Keep ? HookedSetVariable : MockSetVariable));
-	CHECK(SecureBootInstalled == Fake && SecureBootUninstalls == (Fake ? 0 : 1));
-	CHECK(Uninstalls == (Keep || Fake ? 0 : 1));
-	CHECK(VirtualEvent.Closed == !(Keep || Fake));
-	CHECK((gEfiVirtualNotifyEvent != NULL) == (Keep || Fake));
-	if (Keep || Fake)
+	CONST BOOLEAN KeepGetVariable = Fake || KeepVbs;
+	CHECK((RuntimeServices.GetVariable == HookedGetVariable) == KeepGetVariable);
+	CHECK(Uninstalls == (Keep || KeepGetVariable ? 0 : 2));
+	CHECK(VirtualEvent.Closed == !(Keep || KeepGetVariable));
+	CHECK((gEfiVirtualNotifyEvent != NULL) == (Keep || KeepGetVariable));
+	if (Keep || KeepGetVariable)
 	{
 		VirtualEvent.Notify(&VirtualEvent, NULL);
 		CHECK(gEfiGoneVirtual && gEfiVirtualNotifyEvent == NULL);
-		CHECK(Conversions == (Keep ? 2 : 1));
+		CHECK(Conversions == (UINTN)(Keep != 0) + (UINTN)(KeepGetVariable != 0) + 1);
 	}
 	Probe(Keep);
+	if (Keep)
+	{
+		CONST UINTN Calls = SetVariableCalls;
+		CHECK(RuntimeServices.SetVariable(ProbeNameSuffix, EFIMIRAGE_BACKDOOR_VARIABLE_GUID,
+			ExpectedAttributes, 0, NULL) == EFI_WRITE_PROTECTED);
+		CHECK(SetVariableCalls == Calls + 1);
+		EFIMIRAGE_BACKDOOR_DATA Request = { 0 };
+		Request.CookieValue = EFIMIRAGE_BACKDOOR_COOKIE_VALUE;
+		Request.KernelAddress = (VOID*)(MAX_UINTN - 4);
+		Request.Size = 8;
+		Request.ReadOnly = TRUE;
+		CHECK(RuntimeServices.SetVariable(ProbeName, EFIMIRAGE_BACKDOOR_VARIABLE_GUID,
+			EFIMIRAGE_BACKDOOR_VARIABLE_ATTRIBUTES, sizeof(Request), &Request) == EFI_INVALID_PARAMETER);
+		Request.KernelAddress = MM_SYSTEM_RANGE_START;
+		Request.Size = 9;
+		Request.u.UserBuffer = NULL;
+		CHECK(RuntimeServices.SetVariable(ProbeName, EFIMIRAGE_BACKDOOR_VARIABLE_GUID,
+			EFIMIRAGE_BACKDOOR_VARIABLE_ATTRIBUTES, sizeof(Request), &Request) == EFI_INVALID_PARAMETER);
+		CHECK(SetVariableCalls == Calls + 1);
+	}
+	if (KeepVbs)
+	{
+		UINT8 Value = 0;
+		UINTN Size = sizeof(Value);
+		CHECK(RuntimeServices.GetVariable(L"VbsPolicyDisabled", (EFI_GUID*)&mMicrosoftVendorGuid,
+			NULL, &Size, &Value) == EFI_NOT_FOUND && Size == 0 && Value == 0);
+		CHECK(RuntimeServices.GetVariable(L"VbsPolicyDisabled", (EFI_GUID*)&mMicrosoftVendorGuid,
+			NULL, NULL, NULL) == EFI_INVALID_PARAMETER);
+		Size = sizeof(Value);
+		CHECK(RuntimeServices.GetVariable(L"VbsPolicyDisabledOther", (EFI_GUID*)&mMicrosoftVendorGuid,
+			NULL, &Size, &Value) == EFI_SUCCESS && Size == 1 && Value == 1);
+	}
 }
 
 int main(int argc, char** argv)
@@ -490,6 +568,11 @@ int main(int argc, char** argv)
 	EFIMIRAGE_DSE_BYPASS_TYPE Mode = (EFIMIRAGE_DSE_BYPASS_TYPE)atoi(argv[2]);
 	BOOLEAN Fake = atoi(argv[3]) != 0;
 	FailVirtualEvent = strcmp(Case, "initialize-failure") == 0;
+	FailDriverInstall = strcmp(Case, "driver-protocol-failure") == 0;
+	MissingLoadImage = strcmp(Case, "missing-load-image") == 0;
+	MissingStartImage = strcmp(Case, "missing-start-image") == 0;
+	MissingSetVariable = strcmp(Case, "missing-set-variable") == 0;
+	MissingGetVariable = strcmp(Case, "missing-get-variable") == 0;
 	if (strcmp(Case, "stale-state-init") == 0)
 	{
 		StateFlags = EFIMIRAGE_STATE_FLAG_FAKE_VBS;
@@ -500,7 +583,22 @@ int main(int argc, char** argv)
 		return Failures == 0 ? 0 : 1;
 	}
 	Initialize(Mode, Fake);
-	if (FailVirtualEvent)
+	if (MissingLoadImage || MissingStartImage || MissingSetVariable || MissingGetVariable)
+	{
+		CHECK(!VersionInstalled && !DriverInstalled && Uninstalls == 0);
+		CHECK(BootServices.LoadImage == (MissingLoadImage ? NULL : MockLoad));
+		CHECK(BootServices.StartImage == (MissingStartImage ? NULL : MockStart));
+		CHECK(RuntimeServices.SetVariable == (MissingSetVariable ? NULL : MockSetVariable));
+		CHECK(RuntimeServices.GetVariable == (MissingGetVariable ? NULL : MockGetVariable));
+	}
+	else if (FailDriverInstall)
+	{
+		CHECK(!VersionInstalled && !DriverInstalled);
+		CHECK(Uninstalls == 1);
+		CHECK(BootServices.LoadImage == MockLoad && BootServices.StartImage == MockStart);
+		CHECK(RuntimeServices.SetVariable == MockSetVariable && !(RuntimeServices.GetVariable == HookedGetVariable));
+	}
+	else if (FailVirtualEvent)
 		CheckUnloaded();
 	else if (strcmp(Case, "stale-state-config") == 0)
 	{
@@ -511,6 +609,17 @@ int main(int argc, char** argv)
 		if (setjmp(ResetExit) == 0)
 			DriverConfigure(&Config);
 		CHECK(ResetCalled);
+	}
+	else if (strcmp(Case, "config-write-failure") == 0)
+	{
+		EFIMIRAGE_CONFIGURATION_DATA Config = gDriverConfig;
+		Config.FakeSecureBoot = TRUE;
+		FailStateWrite = TRUE;
+		CHECK(DriverConfigure(&Config) == EFI_WRITE_PROTECTED);
+		CHECK(!gDriverConfig.FakeSecureBoot && StateFlags == 0);
+		FailStateWrite = FALSE;
+		CHECK(EfiMirageUnload(gImageHandle) == EFI_SUCCESS);
+		CheckUnloaded();
 	}
 	else if (strcmp(Case, "configuration-version") == 0)
 	{
@@ -578,8 +687,18 @@ int main(int argc, char** argv)
 		Windows.Eligible = Tracked && Mode == DSE_DISABLE_SETVARIABLE_HOOK;
 		MOCK_IMAGE* Active = &Other;
 		BOOLEAN Keep = FALSE;
+		BOOLEAN KeepVbs = FALSE;
 		Other.Action = ExitBoot;
-		if (strcmp(Case, "load-only") == 0)
+		if (strcmp(Case, "runtime-vbs-only") == 0)
+		{
+			CHECK(SetVbsPolicyConfirmed(TRUE) == EFI_SUCCESS);
+			CHECK(StateFlags & EFIMIRAGE_STATE_FLAG_FAKE_VBS);
+			Windows.Action = ExitBoot;
+			Active = &Windows;
+			Keep = Windows.Eligible;
+			KeepVbs = TRUE;
+		}
+		else if (strcmp(Case, "load-only") == 0)
 			Active = NULL;
 		else if (strcmp(Case, "return-failure") == 0 || strcmp(Case, "return-success") == 0)
 		{
@@ -634,7 +753,7 @@ int main(int argc, char** argv)
 		else
 			return 2;
 		UINTN Queries = HandleQueries, Types = Classifications;
-		CheckBootExit(Active, Keep, Fake);
+		CheckBootExit(Active, Keep, Fake, KeepVbs);
 		if (Active != NULL)
 		{
 			CHECK(HandleQueries > Queries);

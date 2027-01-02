@@ -479,10 +479,16 @@ UefiMain(
 		DSE_DISABLE_NONE,
 		FALSE,
 		TRUE,
-		0,
+		1,
 		0,
 		{ 0, 0 }
 	};
+	EFI_GUID MicrosoftVendorGuid = { 0x77fa9abd, 0x0359, 0x4d32, { 0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b } };
+	UINT8 PolicyValue = 1;
+	Status = gRT->SetVariable(L"VbsPolicyDisabled", &MicrosoftVendorGuid,
+		EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+		sizeof(PolicyValue), &PolicyValue);
+	Check(!EFI_ERROR(Status), L"test policy variable created before leaving boot services");
 	Status = Protocol->Configure(&ConfigData);
 	Check(!EFI_ERROR(Status), L"emulation configured before leaving boot services");
 
@@ -522,6 +528,12 @@ UefiMain(
 	Size = sizeof(Value);
 	Status = gRT->GetVariable((CHAR16*)EFI_SETUP_MODE_NAME, &gEfiGlobalVariableGuid, NULL, &Size, &Value);
 	Check(!EFI_ERROR(Status) && Value == 0, L"SetupMode still reads as user mode at runtime");
+
+	Value = 0;
+	Size = sizeof(Value);
+	Status = gRT->GetVariable(L"VbsPolicyDisabled", &MicrosoftVendorGuid, NULL, &Size, &Value);
+	Check(!EFI_ERROR(Status) && Value == 1,
+		L"unconfirmed VBS policy remains visible in a non-Windows runtime boot");
 
 	// The pass-through path must survive conversion as well
 	Size = 0;

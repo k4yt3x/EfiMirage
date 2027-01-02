@@ -5,6 +5,7 @@
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/LegacyBios.h>
+#include <Guid/FileInfo.h>
 #include <Library/PcdLib.h>
 #include <Library/UefiLib.h>
 #include <Library/DebugLib.h>
@@ -24,6 +25,7 @@
 #define EFIMIRAGE_CONFIG_FILENAME		L"\\EFI\\EfiMirage\\EfiMirage.cfg"
 #define EFIMIRAGE_CONFIG_MAX_BYTES		4096
 STATIC CHAR16* mDriverPaths[] = {
+	L"\\EFI\\EfiMirage\\" EFIMIRAGE_DRIVER_FILENAME,
 	L"\\EFI\\Boot\\" EFIMIRAGE_DRIVER_FILENAME,
 	L"\\EFI\\" EFIMIRAGE_DRIVER_FILENAME,
 	L"\\" EFIMIRAGE_DRIVER_FILENAME
@@ -32,19 +34,16 @@ STATIC CHAR16* mDriverPaths[] = {
 STATIC EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *mTextInputEx = NULL;
 
 VOID
-EFIAPI
 BmRepairAllControllers(
 	IN UINTN ReconnectRepairCount
 	);
 
 VOID
-EFIAPI
 BmSetMemoryTypeInformationVariable(
 	IN BOOLEAN Boot
 	);
 
 BOOLEAN
-EFIAPI
 BmIsAutoCreateBootOption(
 	IN EFI_BOOT_MANAGER_LOAD_OPTION *BootOption
 	);
@@ -62,25 +61,43 @@ ResetTextInput(
 }
 
 STATIC
+EFI_STATUS
+ReadInputKey(
+	OUT EFI_KEY_DATA* KeyData
+	)
+{
+	return mTextInputEx != NULL
+		? mTextInputEx->ReadKeyStrokeEx(mTextInputEx, KeyData)
+		: gST->ConIn->ReadKeyStroke(gST->ConIn, &KeyData->Key);
+}
+
+STATIC
 UINT16
 EFIAPI
 WaitForKey(
 	VOID
 	)
 {
-	EFI_KEY_DATA KeyData = { 0 };
-	UINTN Index = 0;
-	if (mTextInputEx != NULL)
+	EFI_EVENT Event = mTextInputEx != NULL ? mTextInputEx->WaitForKeyEx : gST->ConIn->WaitForKey;
+	for (;;)
 	{
-		gBS->WaitForEvent(1, &mTextInputEx->WaitForKeyEx, &Index);
-		mTextInputEx->ReadKeyStrokeEx(mTextInputEx, &KeyData);
+		UINTN Index = 0;
+		EFI_STATUS Status = gBS->WaitForEvent(1, &Event, &Index);
+		if (EFI_ERROR(Status))
+		{
+			Print(L"Input unavailable (%r); continuing.\r\n", Status);
+			return CHAR_NULL;
+		}
+		EFI_KEY_DATA KeyData = { 0 };
+		Status = ReadInputKey(&KeyData);
+		if (!EFI_ERROR(Status))
+			return KeyData.Key.ScanCode;
+		if (Status != EFI_NOT_READY)
+		{
+			Print(L"Cannot read a key (%r); continuing.\r\n", Status);
+			return CHAR_NULL;
+		}
 	}
-	else
-	{
-		gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
-		gST->ConIn->ReadKeyStroke(gST->ConIn, &KeyData.Key);
-	}
-	return KeyData.Key.ScanCode;
 }
 
 STATIC
@@ -91,16 +108,45 @@ WaitForKeyWithTimeout(
 	)
 {
 	ResetTextInput();
-	gBS->Stall(Milliseconds * 1000);
+	EFI_EVENT Timer = NULL;
+	EFI_STATUS Status = gBS->CreateEvent(EVT_TIMER, 0, NULL, NULL, &Timer);
+	if (EFI_ERROR(Status))
+	{
+		Print(L"Input timer unavailable (%r); continuing after the timeout.\r\n", Status);
+		gBS->Stall(Milliseconds * 1000);
+		return CHAR_NULL;
+	}
+	Status = gBS->SetTimer(Timer, TimerRelative, EFI_TIMER_PERIOD_MILLISECONDS(Milliseconds));
+	if (EFI_ERROR(Status))
+	{
+		Print(L"Input timer unavailable (%r); continuing after the timeout.\r\n", Status);
+		gBS->CloseEvent(Timer);
+		gBS->Stall(Milliseconds * 1000);
+		return CHAR_NULL;
+	}
 
-	EFI_KEY_DATA KeyData = { 0 };
-	if (mTextInputEx != NULL)
-		mTextInputEx->ReadKeyStrokeEx(mTextInputEx, &KeyData);
-	else
-		gST->ConIn->ReadKeyStroke(gST->ConIn, &KeyData.Key);
+	EFI_EVENT Events[] = { mTextInputEx != NULL ? mTextInputEx->WaitForKeyEx : gST->ConIn->WaitForKey, Timer };
+	UINT16 ScanCode = CHAR_NULL;
+	for (;;)
+	{
+		UINTN Index = 1;
+		Status = gBS->WaitForEvent(ARRAY_SIZE(Events), Events, &Index);
+		if (EFI_ERROR(Status) || Index == 1)
+			break;
 
+		EFI_KEY_DATA KeyData = { 0 };
+		Status = ReadInputKey(&KeyData);
+		if (Status == EFI_NOT_READY)
+			continue;
+		if (!EFI_ERROR(Status))
+			ScanCode = KeyData.Key.ScanCode;
+		break;
+	}
+	if (EFI_ERROR(Status))
+		Print(L"Input unavailable (%r); continuing.\r\n", Status);
+	gBS->CloseEvent(Timer);
 	ResetTextInput();
-	return KeyData.Key.ScanCode;
+	return ScanCode;
 }
 
 STATIC
@@ -119,16 +165,18 @@ PromptInput(
 		SelectedChar = CHAR_NULL;
 
 		EFI_KEY_DATA KeyData = { 0 };
+		EFI_EVENT Event = mTextInputEx != NULL ? mTextInputEx->WaitForKeyEx : gST->ConIn->WaitForKey;
 		UINTN Index = 0;
-		if (mTextInputEx != NULL)
+		EFI_STATUS Status = gBS->WaitForEvent(1, &Event, &Index);
+		if (!EFI_ERROR(Status))
+			Status = ReadInputKey(&KeyData);
+		if (Status == EFI_NOT_READY)
+			continue;
+		if (EFI_ERROR(Status))
 		{
-			gBS->WaitForEvent(1, &mTextInputEx->WaitForKeyEx, &Index);
-			mTextInputEx->ReadKeyStrokeEx(mTextInputEx, &KeyData);
-		}
-		else
-		{
-			gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
-			gST->ConIn->ReadKeyStroke(gST->ConIn, &KeyData.Key);
+			Print(L"Input unavailable (%r); using the current selection.\r\n", Status);
+			SelectedChar = DefaultSelection;
+			break;
 		}
 
 		if (KeyData.Key.UnicodeChar == CHAR_LINEFEED || KeyData.Key.UnicodeChar == CHAR_CARRIAGE_RETURN)
@@ -192,70 +240,61 @@ StriStr(
 	return NULL;
 }
 
-// 
-// Try to find a file by browsing each device
-// 
+// Look on one volume, or all filesystem volumes if PreferredDevice is NULL.
 STATIC
 EFI_STATUS
 LocateFile(
-	IN CHAR16* ImagePath,
+	IN CONST CHAR16* ImagePath,
+	IN EFI_HANDLE PreferredDevice OPTIONAL,
 	OUT EFI_DEVICE_PATH** DevicePath
 	)
 {
 	*DevicePath = NULL;
-
-	UINTN NumHandles;
-	EFI_HANDLE* Handles;
-	EFI_STATUS Status = gBS->LocateHandleBuffer(ByProtocol,
-												&gEfiSimpleFileSystemProtocolGuid,
-												NULL,
-												&NumHandles,
-												&Handles);
-	if (EFI_ERROR(Status))
-		return Status;
-
-	DEBUG((DEBUG_INFO, "[LOADER] Number of UEFI Filesystem Devices: %llu\r\n", NumHandles));
-
-	for (UINTN i = 0; i < NumHandles; i++)
+	UINTN Count = 1;
+	EFI_HANDLE* Handles = &PreferredDevice;
+	if (PreferredDevice == NULL)
 	{
-		EFI_FILE_IO_INTERFACE *IoDevice;
-		Status = gBS->OpenProtocol(Handles[i],
-									&gEfiSimpleFileSystemProtocolGuid,
-									(VOID**)&IoDevice,
-									gImageHandle,
-									NULL,
-									EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-		if (Status != EFI_SUCCESS)
-			continue;
-
-		EFI_FILE_HANDLE VolumeHandle;
-		Status = IoDevice->OpenVolume(IoDevice, &VolumeHandle);
+		EFI_STATUS Status = gBS->LocateHandleBuffer(ByProtocol,
+			&gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
 		if (EFI_ERROR(Status))
-			continue;
-
-		EFI_FILE_HANDLE FileHandle;
-		Status = VolumeHandle->Open(VolumeHandle,
-									&FileHandle,
-									ImagePath,
-									EFI_FILE_MODE_READ,
-									EFI_FILE_READ_ONLY);
-		if (!EFI_ERROR(Status))
-		{
-			FileHandle->Close(FileHandle);
-			VolumeHandle->Close(VolumeHandle);
-			*DevicePath = FileDevicePath(Handles[i], ImagePath);
-			CHAR16 *PathString = ConvertDevicePathToText(*DevicePath, TRUE, TRUE);
-			DEBUG((DEBUG_INFO, "[LOADER] Found file at %S.\r\n", PathString));
-			if (PathString != NULL)
-				FreePool(PathString);
-			break;
-		}
-		VolumeHandle->Close(VolumeHandle);
+			return Status;
 	}
 
-	FreePool((VOID*)Handles);
+	EFI_STATUS Result = EFI_NOT_FOUND;
+	for (UINTN i = 0; i < Count; ++i)
+	{
+		EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* FileSystem = NULL;
+		EFI_STATUS Status = gBS->OpenProtocol(Handles[i], &gEfiSimpleFileSystemProtocolGuid,
+			(VOID**)&FileSystem, gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+		if (EFI_ERROR(Status) || FileSystem == NULL)
+			continue;
 
-	return Status;
+		EFI_FILE_HANDLE Volume = NULL;
+		Status = FileSystem->OpenVolume(FileSystem, &Volume);
+		if (EFI_ERROR(Status) || Volume == NULL)
+			continue;
+
+		EFI_FILE_HANDLE File = NULL;
+		Status = Volume->Open(Volume, &File, (CHAR16*)ImagePath,
+			EFI_FILE_MODE_READ, EFI_FILE_READ_ONLY);
+		if (!EFI_ERROR(Status) && File != NULL)
+		{
+			File->Close(File);
+			*DevicePath = FileDevicePath(Handles[i], (CHAR16*)ImagePath);
+			if (*DevicePath == NULL)
+				Result = EFI_OUT_OF_RESOURCES;
+			else
+			{
+				Volume->Close(Volume);
+				Result = EFI_SUCCESS;
+				break;
+			}
+		}
+		Volume->Close(Volume);
+	}
+	if (PreferredDevice == NULL && Handles != NULL)
+		FreePool(Handles);
+	return Result;
 }
 
 //
@@ -279,17 +318,17 @@ OpenFileOnOwnVolume(
 									(VOID**)&LoadedImage,
 									gImageHandle,
 									NULL,
-									EFI_OPEN_PROTOCOL_GET_PROTOCOL)))
+									EFI_OPEN_PROTOCOL_GET_PROTOCOL)) || LoadedImage == NULL)
 		return EFI_NOT_FOUND;
 
 	EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* FileSystem = NULL;
 	if (EFI_ERROR(gBS->HandleProtocol(LoadedImage->DeviceHandle,
 									&gEfiSimpleFileSystemProtocolGuid,
-									(VOID**)&FileSystem)))
+									(VOID**)&FileSystem)) || FileSystem == NULL)
 		return EFI_NOT_FOUND;
 
 	EFI_FILE_HANDLE VolumeHandle = NULL;
-	if (EFI_ERROR(FileSystem->OpenVolume(FileSystem, &VolumeHandle)))
+	if (EFI_ERROR(FileSystem->OpenVolume(FileSystem, &VolumeHandle)) || VolumeHandle == NULL)
 		return EFI_NOT_FOUND;
 
 	CONST EFI_STATUS Status = VolumeHandle->Open(VolumeHandle,
@@ -297,10 +336,10 @@ OpenFileOnOwnVolume(
 												(CHAR16*)Path,
 												EFI_FILE_MODE_READ,
 												EFI_FILE_READ_ONLY);
-	if (EFI_ERROR(Status))
+	if (EFI_ERROR(Status) || *FileHandle == NULL)
 	{
 		VolumeHandle->Close(VolumeHandle);
-		return Status;
+		return EFI_ERROR(Status) ? Status : EFI_DEVICE_ERROR;
 	}
 
 	*VolumeHandleOut = VolumeHandle;
@@ -319,8 +358,11 @@ OpenFileAnywhere(
 	OUT EFI_FILE_HANDLE* VolumeHandleOut
 	)
 {
-	if (!EFI_ERROR(OpenFileOnOwnVolume(Path, FileHandle, VolumeHandleOut)))
+	CONST EFI_STATUS OwnStatus = OpenFileOnOwnVolume(Path, FileHandle, VolumeHandleOut);
+	if (!EFI_ERROR(OwnStatus))
 		return EFI_SUCCESS;
+	if (OwnStatus != EFI_NOT_FOUND)
+		return OwnStatus;
 
 	*FileHandle = NULL;
 	*VolumeHandleOut = NULL;
@@ -343,11 +385,11 @@ OpenFileAnywhere(
 										(VOID**)&IoDevice,
 										gImageHandle,
 										NULL,
-										EFI_OPEN_PROTOCOL_GET_PROTOCOL)))
+										EFI_OPEN_PROTOCOL_GET_PROTOCOL)) || IoDevice == NULL)
 			continue;
 
 		EFI_FILE_HANDLE VolumeHandle = NULL;
-		if (EFI_ERROR(IoDevice->OpenVolume(IoDevice, &VolumeHandle)))
+		if (EFI_ERROR(IoDevice->OpenVolume(IoDevice, &VolumeHandle)) || VolumeHandle == NULL)
 			continue;
 
 		Status = VolumeHandle->Open(VolumeHandle,
@@ -355,7 +397,7 @@ OpenFileAnywhere(
 									(CHAR16*)Path,
 									EFI_FILE_MODE_READ,
 									EFI_FILE_READ_ONLY);
-		if (EFI_ERROR(Status))
+		if (EFI_ERROR(Status) || *FileHandle == NULL)
 		{
 			VolumeHandle->Close(VolumeHandle);
 			continue;
@@ -365,7 +407,8 @@ OpenFileAnywhere(
 		break;
 	}
 
-	FreePool(Handles);
+	if (Handles != NULL)
+		FreePool(Handles);
 
 	// Nothing opened: the caller must not be told the file was found.
 	if (*FileHandle == NULL)
@@ -473,7 +516,10 @@ SplitConfigLine(
 
 	CHAR16* Separator = StrStr(Line, L"=");
 	if (Separator == NULL)
+	{
+		*Key = Line;
 		return ConfigLineMalformed;
+	}
 
 	*Separator = L'\0';
 	*Key = Line;
@@ -506,6 +552,22 @@ LoadConfigurationFile(
 	if (EFI_ERROR(OpenFileAnywhere(EFIMIRAGE_CONFIG_FILENAME, &File, &Volume)))
 		return FALSE;
 
+	union {
+		EFI_FILE_INFO Info;
+		UINT8 Buffer[sizeof(EFI_FILE_INFO) + sizeof(EFIMIRAGE_CONFIG_FILENAME)];
+	} FileInfo;
+	UINTN InfoSize = sizeof(FileInfo);
+	CONST EFI_STATUS InfoStatus = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, &FileInfo);
+	if (EFI_ERROR(InfoStatus) || InfoSize < sizeof(EFI_FILE_INFO) || InfoSize > sizeof(FileInfo) ||
+		(FileInfo.Info.Attribute & EFI_FILE_DIRECTORY) != 0)
+	{
+		Print(L"[LOADER] Configuration %s is not a readable file (%r); ignored.\r\n",
+			EFIMIRAGE_CONFIG_FILENAME, EFI_ERROR(InfoStatus) ? InfoStatus : EFI_UNSUPPORTED);
+		File->Close(File);
+		Volume->Close(Volume);
+		return FALSE;
+	}
+
 	UINT8* Raw = AllocateZeroPool(EFIMIRAGE_CONFIG_MAX_BYTES + sizeof(CHAR16));
 	CHAR16* Buffer = AllocateZeroPool((EFIMIRAGE_CONFIG_MAX_BYTES + 1) * sizeof(CHAR16));
 	if (Raw == NULL || Buffer == NULL)
@@ -530,20 +592,32 @@ LoadConfigurationFile(
 			Print(L"[LOADER] Cannot read configuration %s: %r; ignored.\r\n", EFIMIRAGE_CONFIG_FILENAME, Status);
 		else
 			Print(L"[LOADER] Configuration %s exceeds %u bytes; reduce its size. File ignored.\r\n",
-				EFIMIRAGE_CONFIG_FILENAME, (UINTN)EFIMIRAGE_CONFIG_MAX_BYTES);
+				EFIMIRAGE_CONFIG_FILENAME, (UINT32)EFIMIRAGE_CONFIG_MAX_BYTES);
 		FreePool(Raw);
 		FreePool(Buffer);
 		return FALSE;
 	}
 
-	// Decode. UTF-16LE is detected by a BOM or by an ASCII first character followed by a NUL.
 	UINTN Length = 0;
 	CONST UINTN Start = (RawSize >= 3 && Raw[0] == 0xEF && Raw[1] == 0xBB && Raw[2] == 0xBF) ? 3 : 0;
-	CONST BOOLEAN Wide = RawSize - Start >= 2 &&
-		(((Raw[Start] == 0xFF) && (Raw[Start + 1] == 0xFE)) || (Raw[Start] != 0x00 && Raw[Start + 1] == 0x00));
-	CONST UINTN WideStart = Wide && RawSize - Start >= 2 && Raw[Start] == 0xFF && Raw[Start + 1] == 0xFE
-		? Start + 2 : Start;
-
+	CONST BOOLEAN Utf16Bom = RawSize - Start >= 2 && Raw[Start] == 0xFF && Raw[Start + 1] == 0xFE;
+	UINTN OddZeros = 0, EvenZeros = 0;
+	for (UINTN i = Start; i + 1 < RawSize && i - Start < 128; i += 2)
+	{
+		OddZeros += Raw[i + 1] == 0;
+		EvenZeros += Raw[i] == 0;
+	}
+	CONST BOOLEAN Wide = Utf16Bom || (OddZeros >= 2 && OddZeros > EvenZeros * 2);
+	CONST UINTN WideStart = Utf16Bom ? Start + 2 : Start;
+	if ((RawSize >= 2 && Raw[0] == 0xFE && Raw[1] == 0xFF) ||
+		(Wide && (RawSize - WideStart) % sizeof(CHAR16) != 0))
+	{
+		Print(L"[LOADER] Configuration %s has an unsupported or incomplete encoding; ignored.\r\n",
+			EFIMIRAGE_CONFIG_FILENAME);
+		FreePool(Raw);
+		FreePool(Buffer);
+		return FALSE;
+	}
 	if (Wide)
 	{
 		Length = (RawSize - WideStart) / sizeof(CHAR16);
@@ -552,14 +626,20 @@ LoadConfigurationFile(
 	else
 	{
 		for (UINTN i = Start; i < RawSize; ++i)
-		{
-			// A UTF-8 BOM-less file with non-ASCII text only ever has it in comments or values
-			// this parser does not understand, so substituting is better than stopping the parse.
 			Buffer[Length++] = Raw[i] < 0x80 ? (CHAR16)Raw[i] : L'?';
-		}
 	}
 	Buffer[Length] = L'\0';
 	FreePool(Raw);
+	for (UINTN i = 0; i + 1 < Length; ++i)
+	{
+		if (Buffer[i] == L'\0')
+		{
+			Print(L"[LOADER] Configuration %s contains an embedded NUL; ignored.\r\n",
+				EFIMIRAGE_CONFIG_FILENAME);
+			FreePool(Buffer);
+			return FALSE;
+		}
+	}
 
 	Print(L"[LOADER] Applying configuration from %s.\r\n", EFIMIRAGE_CONFIG_FILENAME);
 
@@ -574,7 +654,7 @@ LoadConfigurationFile(
 		CHAR16* Value;
 		CONST CONFIG_LINE_KIND Kind = SplitConfigLine(Line, &Key, &Value);
 		if (Kind == ConfigLineMalformed)
-			Print(L"[LOADER] Configuration line \"%s\" has no '='; ignored.\r\n", Line);
+			Print(L"[LOADER] Configuration line \"%s\" has no '='; ignored.\r\n", Key);
 		else if (Kind == ConfigLineSetting)
 		{
 			BOOLEAN Boolean;
@@ -588,7 +668,7 @@ LoadConfigurationFile(
 					ConfigData->DseBypassMethod = DSE_DISABLE_NONE;
 				else
 					Print(L"[LOADER] Unknown DseBypass value \"%s\"; keeping %u.\r\n",
-						Value, (UINTN)ConfigData->DseBypassMethod);
+						Value, (UINT32)ConfigData->DseBypassMethod);
 			}
 			else if (EqualsIgnoreCase(Key, L"WaitForKeyPress"))
 			{
@@ -596,7 +676,7 @@ LoadConfigurationFile(
 					ConfigData->WaitForKeyPress = Boolean;
 				else
 					Print(L"[LOADER] Invalid WaitForKeyPress value \"%s\"; keeping %u.\r\n",
-						Value, (UINTN)ConfigData->WaitForKeyPress);
+						Value, (UINT32)ConfigData->WaitForKeyPress);
 			}
 			else if (EqualsIgnoreCase(Key, L"FakeSecureBoot"))
 			{
@@ -604,7 +684,7 @@ LoadConfigurationFile(
 					ConfigData->FakeSecureBoot = Boolean;
 				else
 					Print(L"[LOADER] Invalid FakeSecureBoot value \"%s\"; keeping %u.\r\n",
-						Value, (UINTN)ConfigData->FakeSecureBoot);
+						Value, (UINT32)ConfigData->FakeSecureBoot);
 			}
 			else if (EqualsIgnoreCase(Key, L"FakeDma"))
 			{
@@ -612,19 +692,21 @@ LoadConfigurationFile(
 					ConfigData->FakeDma = Boolean;
 				else
 					Print(L"[LOADER] Invalid FakeDma value \"%s\"; keeping %u.\r\n",
-						Value, (UINTN)ConfigData->FakeDma);
+						Value, (UINT32)ConfigData->FakeDma);
 			}
 			else if (EqualsIgnoreCase(Key, L"FakeVbs"))
 			{
-				if (EqualsIgnoreCase(Value, L"0") || EqualsIgnoreCase(Value, L"off") || EqualsIgnoreCase(Value, L"no"))
-					ConfigData->FakeVbs = 0;
-				else if (EqualsIgnoreCase(Value, L"1") || EqualsIgnoreCase(Value, L"strict") || EqualsIgnoreCase(Value, L"yes"))
-					ConfigData->FakeVbs = 1;
-				else if (EqualsIgnoreCase(Value, L"2") || EqualsIgnoreCase(Value, L"audit"))
+				if (EqualsIgnoreCase(Value, L"2") || EqualsIgnoreCase(Value, L"audit"))
 					ConfigData->FakeVbs = 2;
+				else if (ParseConfigBoolean(Value, &Boolean))
+					ConfigData->FakeVbs = Boolean ? 1 : 0;
+				else if (EqualsIgnoreCase(Value, L"off"))
+					ConfigData->FakeVbs = 0;
+				else if (EqualsIgnoreCase(Value, L"strict"))
+					ConfigData->FakeVbs = 1;
 				else
 					Print(L"[LOADER] Invalid FakeVbs value \"%s\"; keeping %u.\r\n",
-						Value, (UINTN)ConfigData->FakeVbs);
+						Value, (UINT32)ConfigData->FakeVbs);
 			}
 			else
 			{
@@ -655,7 +737,7 @@ SetHighestAvailableTextMode(
 		return EFI_NOT_READY;
 
 	INT32 MaxModeNum = 0;
-	UINTN Cols, Rows, MaxWeightedColsXRows = 0;
+	UINTN Cols, Rows, MaxCells = 0;
 	EFI_STATUS Status = EFI_SUCCESS;
 
 	for (INT32 ModeNum = 0; ModeNum < gST->ConOut->Mode->MaxMode; ModeNum++)
@@ -664,12 +746,12 @@ SetHighestAvailableTextMode(
 		if (EFI_ERROR(Status))
 			continue;
 
-		// Accept only modes where the total of (Rows * Columns) >= the previous known best.
-		// Use 16:10 as an arbitrary weighting that lies in between the common 4:3 and 16:9 ratios
-		CONST UINTN WeightedColsXRows = (16 * Rows) * (10 * Cols);
-		if (WeightedColsXRows >= MaxWeightedColsXRows)
+		if (Rows != 0 && Cols > MAX_UINTN / Rows)
+			continue;
+		CONST UINTN Cells = Rows * Cols;
+		if (Cells >= MaxCells)
 		{
-			MaxWeightedColsXRows = WeightedColsXRows;
+			MaxCells = Cells;
 			MaxModeNum = ModeNum;
 		}
 	}
@@ -702,19 +784,31 @@ StartEfiMirage(
 	EFI_STATUS Status = gBS->LocateProtocol(&gEfiMirageDriverProtocolGuid,
 											NULL,
 											(VOID**)&EfiMirageDriverProtocol);
-	ASSERT((!EFI_ERROR(Status) || Status == EFI_NOT_FOUND));
+	if (EFI_ERROR(Status) && Status != EFI_NOT_FOUND)
+		goto Exit;
 	if (Status == EFI_NOT_FOUND)
 	{
 		Print(L"[LOADER] Locating and loading driver file %S...\r\n", EFIMIRAGE_DRIVER_FILENAME);
-		for (UINT32 i = 0; i < ARRAY_SIZE(mDriverPaths); ++i)
+		EFI_LOADED_IMAGE_PROTOCOL* OwnImage = NULL;
+		Status = gBS->OpenProtocol(gImageHandle, &gEfiLoadedImageProtocolGuid,
+			(VOID**)&OwnImage, gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+		CONST EFI_HANDLE OwnDevice = !EFI_ERROR(Status) && OwnImage != NULL ? OwnImage->DeviceHandle : NULL;
+		for (UINTN Pass = 0; Pass < 2 && DriverDevicePath == NULL; ++Pass)
 		{
-			Status = LocateFile(mDriverPaths[i], &DriverDevicePath);
-			if (!EFI_ERROR(Status))
+			if (Pass == 0 && OwnDevice == NULL)
+				continue;
+			for (UINTN i = 0; i < ARRAY_SIZE(mDriverPaths); ++i)
+			{
+				Status = LocateFile(mDriverPaths[i], Pass == 0 ? OwnDevice : NULL, &DriverDevicePath);
+				if (!EFI_ERROR(Status) || Status == EFI_OUT_OF_RESOURCES)
+					break;
+			}
+			if (Status == EFI_OUT_OF_RESOURCES)
 				break;
 		}
-		if (EFI_ERROR(Status))
+		if (DriverDevicePath == NULL)
 		{
-			Print(L"[LOADER] Failed to find driver file %S.\r\n", EFIMIRAGE_DRIVER_FILENAME);
+			Print(L"[LOADER] Cannot locate driver file %S (%r).\r\n", EFIMIRAGE_DRIVER_FILENAME, Status);
 			goto Exit;
 		}
 
@@ -725,8 +819,12 @@ StartEfiMirage(
 								NULL,
 								0,
 								&DriverHandle);
-		if (EFI_ERROR(Status))
+		if (EFI_ERROR(Status) || DriverHandle == NULL)
 		{
+			if (DriverHandle != NULL)
+				gBS->UnloadImage(DriverHandle);
+			if (!EFI_ERROR(Status))
+				Status = EFI_LOAD_ERROR;
 			Print(L"[LOADER] LoadImage failed: %llx (%r).\r\n", Status, Status);
 			goto Exit;
 		}
@@ -801,7 +899,7 @@ StartEfiMirage(
 
 		Print(L"Report VBS and memory integrity as enabled and running (current: %u)?\n"
 			L"    [0] No\r\n    [1] Yes, HVCI enforced\r\n    [2] Yes, HVCI audit\r\n    ",
-			(UINTN)ConfigData.FakeVbs);
+			(UINT32)ConfigData.FakeVbs);
 		CONST UINT16 AcceptedVbs[] = { L'0', L'1', L'2' };
 		CONST UINT16 SelectedFakeVbs = PromptInput(AcceptedVbs,
 												sizeof(AcceptedVbs) / sizeof(UINT16),
@@ -851,6 +949,21 @@ Exit:
 	return Status;
 }
 
+STATIC
+VOID
+EFIAPI
+ClearBootCurrent(
+	IN BOOLEAN Updated
+	)
+{
+	if (!Updated)
+		return;
+	CONST EFI_STATUS Status = gRT->SetVariable(EFI_BOOT_CURRENT_VARIABLE_NAME,
+		&gEfiGlobalVariableGuid, 0, 0, NULL);
+	if (EFI_ERROR(Status) && Status != EFI_NOT_FOUND)
+		Print(L"Could not clear BootCurrent (%r); reboot before choosing another boot entry.\r\n", Status);
+}
+
 //
 // Attempt to boot each Windows boot option in the BootOptions array.
 // This function is a combined and simplified version of BootBootOptions (BdsDxe) and EfiBootManagerBoot (UefiBootManagerLib),
@@ -869,7 +982,6 @@ TryBootOptionsInOrder(
 	//
 	// Iterate over the boot options 'in BootOrder order'
 	//
-	EFI_DEVICE_PATH_PROTOCOL* FullPath;
 	for (UINTN Index = 0; Index < BootOptionCount; ++Index)
 	{
 		//
@@ -893,6 +1005,11 @@ TryBootOptionsInOrder(
 		//
 		// Ignore legacy (BBS) entries, unless non-Windows entries are allowed (second boot attempt)
 		//
+		if (BootOptions[Index].FilePath == NULL)
+		{
+			BootOptions[Index].Status = EFI_INVALID_PARAMETER;
+			continue;
+		}
 		const BOOLEAN IsLegacy = DevicePathType(BootOptions[Index].FilePath) == BBS_DEVICE_PATH &&
 			DevicePathSubType(BootOptions[Index].FilePath) == BBS_BBS_DP;
 		if (OnlyBootWindows && IsLegacy)
@@ -911,7 +1028,8 @@ TryBootOptionsInOrder(
 		}
 
 		// We need the full path to LoadImage the file with BootPolicy = TRUE.
-		UINTN FileSize;
+		UINTN FileSize = 0;
+		EFI_DEVICE_PATH_PROTOCOL* FullPath = NULL;
 		VOID* FileBuffer = EfiBootManagerGetLoadOptionBuffer(BootOptions[Index].FilePath, &FullPath, &FileSize);
 		if (FileBuffer != NULL)
 			FreePool(FileBuffer);
@@ -957,10 +1075,9 @@ TryBootOptionsInOrder(
 		//
 		// Boot this image.
 		//
-		// DO NOT: call EfiBootManagerBoot(BootOption) to 'simplify' this process.
-		// The driver will not work in this case due to EfiBootManagerBoot calling BmSetMemoryTypeInformationVariable(),
-		// which performs a warm reset of the system if, for example, the category of the current boot option changed
-		// from 'app' to 'boot'. Which is precisely what we are doing...
+		// EfiBootManagerBoot also manages boot-option transitions. This loader makes its own
+		// selection; the memory-type update below cannot reset this platform because
+		// PcdResetOnMemoryTypeInformationChange is FALSE.
 		//
 		// Change the BootCurrent variable to the option number for our boot selection
 		UINT16 OptionNumber = (UINT16)BootOptions[Index].OptionNumber;
@@ -969,7 +1086,9 @@ TryBootOptionsInOrder(
 											EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
 											sizeof(UINT16),
 											&OptionNumber);
-		ASSERT_EFI_ERROR(Status);
+		CONST BOOLEAN BootCurrentUpdated = !EFI_ERROR(Status);
+		if (!BootCurrentUpdated)
+			Print(L"BootCurrent could not be updated (%r); booting with its existing value.\r\n", Status);
 
 		// Signal the EVT_SIGNAL_READY_TO_BOOT event
 		EfiSignalEventReadyToBoot();
@@ -988,17 +1107,22 @@ TryBootOptionsInOrder(
 				L"The legacy OS will be booted, but EfiMirage will not work.\r\nPress any key to acknowledge...\r\n");
 			WaitForKey();
 
-			EFI_LEGACY_BIOS_PROTOCOL *LegacyBios;
+			EFI_LEGACY_BIOS_PROTOCOL *LegacyBios = NULL;
 			Status = gBS->LocateProtocol(&gEfiLegacyBiosProtocolGuid,
 										NULL,
 										(VOID**)&LegacyBios);
-			ASSERT_EFI_ERROR(Status);
-
-			BootOptions[Index].Status = LegacyBios->LegacyBoot(LegacyBios,
-															(BBS_BBS_DEVICE_PATH*)BootOptions[Index].FilePath,
-															BootOptions[Index].OptionalDataSize,
-															BootOptions[Index].OptionalData);
-			return !EFI_ERROR(BootOptions[Index].Status);
+			if (FullPath != BootOptions[Index].FilePath)
+				FreePool(FullPath);
+			if (!EFI_ERROR(Status) && LegacyBios != NULL)
+				Status = LegacyBios->LegacyBoot(LegacyBios,
+								(BBS_BBS_DEVICE_PATH*)BootOptions[Index].FilePath,
+								BootOptions[Index].OptionalDataSize,
+								BootOptions[Index].OptionalData);
+			else if (!EFI_ERROR(Status))
+				Status = EFI_NOT_FOUND;
+			BootOptions[Index].Status = Status;
+			ClearBootCurrent(BootCurrentUpdated);
+			return !EFI_ERROR(Status);
 		}
 
 		// Ensure the image path is connected end-to-end by Dispatch()ing any required drivers through DXE services
@@ -1018,26 +1142,35 @@ TryBootOptionsInOrder(
 		if (FullPath != BootOptions[Index].FilePath)
 			FreePool(FullPath);
 
-		if (EFI_ERROR(Status))
+		if (EFI_ERROR(Status) || ImageHandle == NULL)
 		{
-			// Unload if execution could not be deferred to avoid a resource leak
-			if (Status == EFI_SECURITY_VIOLATION)
+			if (Status == EFI_SECURITY_VIOLATION && ImageHandle != NULL)
 				gBS->UnloadImage(ImageHandle);
-
+			if (!EFI_ERROR(Status))
+				Status = EFI_LOAD_ERROR;
 			Print(L"LoadImage error %llx (%r)\r\n", Status, Status);
 			BootOptions[Index].Status = Status;
+			ClearBootCurrent(BootCurrentUpdated);
 			continue;
 		}
 
 		// Get loaded image info
-		EFI_LOADED_IMAGE_PROTOCOL* ImageInfo;
+		EFI_LOADED_IMAGE_PROTOCOL* ImageInfo = NULL;
 		Status = gBS->OpenProtocol(ImageHandle,
 									&gEfiLoadedImageProtocolGuid,
 									(VOID**)&ImageInfo,
 									gImageHandle,
 									NULL,
 									EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-		ASSERT_EFI_ERROR(Status);
+		if (EFI_ERROR(Status) || ImageInfo == NULL)
+		{
+			if (!EFI_ERROR(Status))
+				Status = EFI_NOT_FOUND;
+			BootOptions[Index].Status = Status;
+			gBS->UnloadImage(ImageHandle);
+			ClearBootCurrent(BootCurrentUpdated);
+			continue;
+		}
 
 		// Set image load options from the boot option
 		if (!BmIsAutoCreateBootOption(&BootOptions[Index]))
@@ -1058,28 +1191,15 @@ TryBootOptionsInOrder(
 								&BootOptions[Index].ExitDataSize,
 								&BootOptions[Index].ExitData);
 		BootOptions[Index].Status = Status;
+		// An image that returns, including one returning an error, leaves us in boot services.
+		gBS->SetWatchdogTimer(0, 0, 0, NULL);
+		ClearBootCurrent(BootCurrentUpdated);
 		if (EFI_ERROR(Status))
 		{
 			Print(L"StartImage error %llx (%r)\r\n", Status, Status);
 			continue;
 		}
-
-		//
-		// Success. Code below is never executed
-		//
-
-		// Clear the watchdog timer after the image returns
-		gBS->SetWatchdogTimer(0x0000, 0x0000, 0x0000, NULL);
-
-		// Clear the BootCurrent variable
-		gRT->SetVariable(EFI_BOOT_CURRENT_VARIABLE_NAME,
-						&gEfiGlobalVariableGuid,
-						0,
-						0,
-						NULL);
-
-		if (BootOptions[Index].Status == EFI_SUCCESS)
-			return TRUE;
+		return TRUE;
 	}
 
 	// All boot attempts failed, or no suitable entries were found
@@ -1160,8 +1280,10 @@ UefiMain(
 	// Query all boot options, and try each following the order set in the "BootOrder" variable, except
 	// (1) Do not boot ourselves again, and
 	// (2) The description or filename must indicate the boot option is some form of Windows.
-	UINTN BootOptionCount;
+	UINTN BootOptionCount = 0;
 	EFI_BOOT_MANAGER_LOAD_OPTION* BootOptions = EfiBootManagerGetLoadOptions(&BootOptionCount, LoadOptionTypeBoot);
+	if (BootOptions == NULL)
+		BootOptionCount = 0;
 	BOOLEAN BootSuccess = TryBootOptionsInOrder(BootOptions,
 												BootOptionCount,
 												CurrentBootOptionIndex,
@@ -1174,7 +1296,8 @@ UefiMain(
 											CurrentBootOptionIndex,
 											FALSE);
 	}
-	EfiBootManagerFreeLoadOptions(BootOptions, BootOptionCount);
+	if (BootOptions != NULL)
+		EfiBootManagerFreeLoadOptions(BootOptions, BootOptionCount);
 
 	if (BootSuccess)
 		return EFI_SUCCESS;

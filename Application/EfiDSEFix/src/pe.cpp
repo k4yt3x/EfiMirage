@@ -110,85 +110,115 @@ MapFileSectionView(
 	return Status;
 }
 
+static
+BOOLEAN
+MappedRange(
+    _In_ SIZE_T Size,
+    _In_ SIZE_T Offset,
+    _In_ SIZE_T Length
+    )
+{
+    return Offset <= Size && Length <= Size - Offset;
+}
+
+PIMAGE_NT_HEADERS
+GetValidatedNtHeaders(
+    _In_ PVOID ImageBase,
+    _In_ SIZE_T ViewSize
+    )
+{
+    if (ImageBase == nullptr || !MappedRange(ViewSize, 0, sizeof(IMAGE_DOS_HEADER)))
+        return nullptr;
+    const PUCHAR Base = static_cast<PUCHAR>(ImageBase);
+    const PIMAGE_DOS_HEADER Dos = reinterpret_cast<PIMAGE_DOS_HEADER>(Base);
+    if (Dos->e_magic != IMAGE_DOS_SIGNATURE || Dos->e_lfanew < 0)
+        return nullptr;
+    const SIZE_T Offset = static_cast<SIZE_T>(Dos->e_lfanew);
+    if (!MappedRange(ViewSize, Offset, sizeof(IMAGE_NT_HEADERS64)))
+        return nullptr;
+    const PIMAGE_NT_HEADERS Nt = reinterpret_cast<PIMAGE_NT_HEADERS>(Base + Offset);
+    if (Nt->Signature != IMAGE_NT_SIGNATURE ||
+        Nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        Nt->OptionalHeader.SizeOfImage > ViewSize ||
+        Nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+        return nullptr;
+    const SIZE_T SectionOffset = Offset + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + Nt->FileHeader.SizeOfOptionalHeader;
+    if (!MappedRange(ViewSize, SectionOffset,
+        static_cast<SIZE_T>(Nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER)))
+        return nullptr;
+    return Nt;
+}
+
 BOOLEAN
 AddressIsInSection(
-	_In_ PUCHAR ImageBase,
-	_In_ PUCHAR Address,
-	_In_ PIMAGE_NT_HEADERS NtHeaders,
-	_In_ PCCH SectionName
-	)
+    _In_ PUCHAR ImageBase,
+    _In_ PUCHAR Address,
+    _In_ PIMAGE_NT_HEADERS NtHeaders,
+    _In_ PCCH SectionName
+    )
 {
-	if (ImageBase > Address)
-		return FALSE;
-	if (Address >= ImageBase + NtHeaders->OptionalHeader.SizeOfImage)
-		return FALSE;
-
-	const ULONG Rva = static_cast<ULONG>(static_cast<ULONG_PTR>(Address - ImageBase));
-	PIMAGE_SECTION_HEADER Section = IMAGE_FIRST_SECTION(NtHeaders);
-	const USHORT NumberOfSections = NtHeaders->FileHeader.NumberOfSections;
-	for (USHORT i = 0; i < NumberOfSections; ++i)
-	{
-		if (Section->VirtualAddress <= Rva &&
-			Section->VirtualAddress + Section->Misc.VirtualSize > Rva)
-		{
-			if (strncmp(reinterpret_cast<PCCH>(Section->Name), SectionName, IMAGE_SIZEOF_SHORT_NAME) == 0)
-				return TRUE;
-		}
-		Section++;
-	}
-	return FALSE;
+    const ULONG_PTR Base = reinterpret_cast<ULONG_PTR>(ImageBase);
+    const ULONG_PTR Target = reinterpret_cast<ULONG_PTR>(Address);
+    if (Target < Base || Target - Base >= NtHeaders->OptionalHeader.SizeOfImage)
+        return FALSE;
+    const ULONG Rva = static_cast<ULONG>(Target - Base);
+    const PIMAGE_SECTION_HEADER Sections = IMAGE_FIRST_SECTION(NtHeaders);
+    for (USHORT i = 0; i < NtHeaders->FileHeader.NumberOfSections; ++i)
+    {
+        const PIMAGE_SECTION_HEADER Section = &Sections[i];
+        if (Rva >= Section->VirtualAddress &&
+            Rva - Section->VirtualAddress < Section->Misc.VirtualSize &&
+            strncmp(reinterpret_cast<PCCH>(Section->Name), SectionName, IMAGE_SIZEOF_SHORT_NAME) == 0)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 PVOID
 GetProcedureAddress(
-	_In_ ULONG_PTR DllBase,
-	_In_ PCCH RoutineName
-	)
+    _In_ ULONG_PTR DllBase,
+    _In_ SIZE_T ViewSize,
+    _In_ PCCH RoutineName
+    )
 {
-	// Find and verify PE headers
-	const PIMAGE_DOS_HEADER DosHeader = reinterpret_cast<PIMAGE_DOS_HEADER>(DllBase);
-	if (DosHeader->e_magic != IMAGE_DOS_SIGNATURE)
-		return nullptr;
-	const PIMAGE_NT_HEADERS NtHeaders = reinterpret_cast<PIMAGE_NT_HEADERS>(DllBase + DosHeader->e_lfanew);
-	if (NtHeaders->Signature != IMAGE_NT_SIGNATURE)
-		return nullptr;
-
-	// Get the export directory RVA and size
-	const PIMAGE_DATA_DIRECTORY ImageDirectories = HEADER_FIELD(NtHeaders, DataDirectory);
-	const ULONG ExportDirRva = ImageDirectories[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-	const ULONG ExportDirSize = ImageDirectories[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-
-	// Read the export directory
-	const PIMAGE_EXPORT_DIRECTORY ExportDirectory = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(DllBase + ExportDirRva);
-	const PULONG AddressOfFunctions = reinterpret_cast<PULONG>(DllBase + ExportDirectory->AddressOfFunctions);
-	const PUSHORT AddressOfNameOrdinals = reinterpret_cast<PUSHORT>(DllBase + ExportDirectory->AddressOfNameOrdinals);
-	const PULONG AddressOfNames = reinterpret_cast<PULONG>(DllBase + ExportDirectory->AddressOfNames);
-
-	// Look up the import name in the name table using a binary search
-	LONG Low = 0;
-	LONG Middle = 0;
-	LONG High = static_cast<LONG>(ExportDirectory->NumberOfNames) - 1;
-
-	while (High >= Low)
-	{
-		// Compute the next probe index and compare the import name
-		Middle = (Low + High) >> 1;
-		const LONG Result = strcmp(RoutineName, reinterpret_cast<PCHAR>(DllBase + AddressOfNames[Middle]));
-		if (Result < 0)
-			High = Middle - 1;
-		else if (Result > 0)
-			Low = Middle + 1;
-		else
-			break;
-	}
-
-	// If the high index is less than the low index, then a matching table entry
-	// was not found. Otherwise, get the ordinal number from the ordinal table
-	if (High < Low || Middle >= static_cast<LONG>(ExportDirectory->NumberOfFunctions))
-		return nullptr;
-	const ULONG FunctionRva = AddressOfFunctions[AddressOfNameOrdinals[Middle]];
-	if (FunctionRva >= ExportDirRva && FunctionRva < ExportDirRva + ExportDirSize)
-		return nullptr; // Ignore forwarded exports
-
-	return reinterpret_cast<PVOID>(DllBase + FunctionRva);
+    if (RoutineName == nullptr)
+        return nullptr;
+    const PIMAGE_NT_HEADERS Nt = GetValidatedNtHeaders(reinterpret_cast<PVOID>(DllBase), ViewSize);
+    if (Nt == nullptr)
+        return nullptr;
+    const ULONG ImageSize = Nt->OptionalHeader.SizeOfImage;
+    const IMAGE_DATA_DIRECTORY Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (Dir.VirtualAddress == 0 || Dir.Size == 0 ||
+        !MappedRange(ImageSize, Dir.VirtualAddress, Dir.Size) ||
+        !MappedRange(ImageSize, Dir.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY)))
+        return nullptr;
+    const PIMAGE_EXPORT_DIRECTORY Exports = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(DllBase + Dir.VirtualAddress);
+    if (!MappedRange(ImageSize, Exports->AddressOfFunctions,
+        static_cast<SIZE_T>(Exports->NumberOfFunctions) * sizeof(ULONG)) ||
+        !MappedRange(ImageSize, Exports->AddressOfNames,
+        static_cast<SIZE_T>(Exports->NumberOfNames) * sizeof(ULONG)) ||
+        !MappedRange(ImageSize, Exports->AddressOfNameOrdinals,
+        static_cast<SIZE_T>(Exports->NumberOfNames) * sizeof(USHORT)))
+        return nullptr;
+    const PULONG Functions = reinterpret_cast<PULONG>(DllBase + Exports->AddressOfFunctions);
+    const PULONG Names = reinterpret_cast<PULONG>(DllBase + Exports->AddressOfNames);
+    const PUSHORT Ordinals = reinterpret_cast<PUSHORT>(DllBase + Exports->AddressOfNameOrdinals);
+    for (ULONG i = 0; i < Exports->NumberOfNames; ++i)
+    {
+        const ULONG NameRva = Names[i];
+        if (NameRva >= ImageSize ||
+            memchr(reinterpret_cast<PCCH>(DllBase + NameRva), 0, ImageSize - NameRva) == nullptr)
+            return nullptr;
+        if (strcmp(RoutineName, reinterpret_cast<PCCH>(DllBase + NameRva)) != 0)
+            continue;
+        if (Ordinals[i] >= Exports->NumberOfFunctions)
+            return nullptr;
+        const ULONG FunctionRva = Functions[Ordinals[i]];
+        if (FunctionRva == 0 || FunctionRva >= ImageSize ||
+            (FunctionRva >= Dir.VirtualAddress && FunctionRva - Dir.VirtualAddress < Dir.Size))
+            return nullptr;
+        return reinterpret_cast<PVOID>(DllBase + FunctionRva);
+    }
+    return nullptr;
 }

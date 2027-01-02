@@ -14,12 +14,12 @@ Security app and the software on top of them read.
 
 | Surface | Reported | Notes |
 |---|---|---|
-| `SystemCodeIntegrityInformation` (0x67) | `0xF405` | `ENABLED \| UMCI \| WHQL \| HVCI_KMCI \| KVCI_STRICT \| HVCI_IUM`; audit mode reports `0xEC05` |
+| `SystemCodeIntegrityInformation` (0x67) | `0xF405` | `ENABLED \| UMCI \| WHQL \| HVCI_KMCI \| HVCI_STRICT \| HVCI_IUM`; audit mode reports `0xEC05` |
 | `SystemIsolatedUserModeInformation` (0xA5) | `37 10 01` | Secure Kernel running, HVCI enabled and strict, firmware page protection, VBS key available/persistent/TPM-bound |
 | `SystemCodeIntegrityPolicyInformation` (0xA4) | unchanged | on a real machine its `HVCIOptions` stays 0 while HVCI runs, so it is left alone |
 | `SystemDmaProtectionInformation` (0xA9) | byte 0 = 1 with `FakeDma=1` | unchanged otherwise; does not enable an IOMMU |
 | `SystemDmaGuardPolicyInformation` (0xCA) | byte 0 = 1 with `FakeDma=1` | unchanged otherwise; policy report only |
-| `VbsPolicyDisabled` EFI variable | hidden at runtime | `winload` still reads it before `ExitBootServices`, so VBS stays off |
+| `VbsPolicyDisabled` EFI variable | hidden from `GetVariable` at runtime after a confirmed Windows boot | `winload` reads it first; enumeration still reveals its name |
 
 The values are the measured output of Windows 11 26100.9974 with memory integrity on; see
 `docs/vbs.md` history in the repository for the off/on diff.
@@ -34,7 +34,7 @@ The values are the measured output of Windows 11 26100.9974 with memory integrit
 - **CPUID.** The hypervisor's `0x40000003:EBX` AccessVsm bit describes whether VBS was launched;
   with `VbsPolicyDisabled` set, it is not.
 - **The registry.** `CI\State\HVCIEnabled` is a volatile key the kernel creates only when HVCI
-  really runs. Write it yourself (volatile, never persistent) if a check needs it. The
+  really runs. The `-a` runtime restoration below creates it as a volatile key.
   `DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity` keys describe configuration, not
   state; writing `Enabled=1` there makes Windows try to start HVCI on the next boot, which
   `VbsPolicyDisabled` then prevents.
@@ -78,9 +78,14 @@ The driver writes a boot-service + runtime (never non-volatile) variable `Mirage
 private GUID. It records the Secure Boot setting at driver load or `Configure()`, but records the
 fake-VBS flag only after winload's `VbsPolicyDisabled` write succeeded for this boot. `EfiDSEFix`
 trusts that flag when its ordinary VBS queries are emulated, so `-c`, `-d` and `-r` keep working
-without overriding a failed VBS-disable attempt. A failure to patch the kernel can still leave
-VBS reporting incomplete. The flag is cleared if the Windows boot returns; if the firmware
-refuses to clear it, EfiMirage cold-reboots rather than continuing with a stale safety flag.
+without overriding a failed VBS-disable attempt. The three VBS query patches (0xA5, 0x5B,
+and 0x67) resolve and validate their function context and non-overlapping write ranges before
+any write. If a site is absent, ambiguous, or in the wrong function, none of the three VBS
+emulation patches is applied. `DseBypass = boot` can independently change the 0x67 report.
+The DMA policy patch (0xCA) is likewise checked against the query function. A failure to
+patch kernel policy can still leave VBS reporting incomplete. The flag is cleared if winload
+returns to the boot manager or a Windows boot returns to firmware; if the firmware refuses to clear it,
+EfiMirage cold-reboots rather than continuing with a stale safety flag.
 Unload removes the variable. `-a` refuses to modify Windows state unless the flag is present and
 both kernel VBS queries report HVCI. The variable is volatile and never written to NVRAM.
 
@@ -107,9 +112,10 @@ fails to start, which is every boot here, so those two keys have to be written a
 boot (writing `Locked = 0` does not prevent it). `EfiDSEFix -a` does that, creates
 `CI\State\HVCIEnabled` as a **volatile** key the way a real HVCI boot does (it is gone after a
 reboot and leaves nothing behind), and ORs `0x1C000` into `g_CiOptions` so kernel drivers that
-pattern-scan the variable see the same value as on a VBS machine. `-d` and `-e` preserve those
-bits. It is needed once per boot, not once ever. In a permanent directory containing the
-extracted release bundle, run `powershell -ExecutionPolicy Bypass -File .\install-vbs-task.ps1`
+pattern-scan the variable see the same value as on a VBS machine. `-d` and `-e` without a
+value preserve the existing HVCI bits; an explicit `-e <hex>` uses exactly the supplied value.
+The `-a` restoration is needed once per boot, not once ever. In a permanent directory containing
+the extracted release bundle, run `powershell -ExecutionPolicy Bypass -File .\install-vbs-task.ps1`
 as Administrator. This installs a task that runs the adjacent `EfiDSEFix.exe -a` as SYSTEM at
 startup. The executable must remain at that path. `-a` makes no changes and exits with failure if
 this boot has not established VBS emulation; it also reports failures to restore any CI or registry
@@ -117,6 +123,11 @@ state. Before turning `FakeVbs` off or removing EfiMirage, remove the task with
 `powershell -ExecutionPolicy Bypass -File .\install-vbs-task.ps1 -Remove`. Removing the task does
 not revert DeviceGuard configuration written by previous `-a` runs. A boot-start driver that reads
 `g_CiOptions` before the task runs still sees `0x6`.
+
+`GetNextVariableName` is not hooked. An application that enumerates firmware variables can
+still see the `VbsPolicyDisabled` name even when `GetVariable` hides its value. Non-Windows and
+unconfirmed boots do not hide the value. Avoid relying on firmware-variable enumeration as
+proof of VBS; query the kernel and the secure-kernel surfaces instead.
 
 ## Why the remaining differences exist
 

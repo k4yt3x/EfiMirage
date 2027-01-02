@@ -36,6 +36,19 @@ STATIC CONST UINT8 SigImgArchStartBootApplication[] = {
 	0x41, 0xB8, 0x09, 0x00, 0x00, 0xD0				// mov r8d, 0D0000009h
 };
 
+STATIC
+VOID
+InstallBootManagerInlineHook(
+	IN VOID* OriginalFunction,
+	IN VOID* HookFunction
+	)
+{
+	CONST EFI_TPL Tpl = gBS->RaiseTPL(TPL_HIGH_LEVEL);
+	CopyWpMem(OriginalFunction, gHookTemplate, sizeof(gHookTemplate));
+	CopyWpMem((UINT8*)OriginalFunction + gHookTemplateAddressOffset, &HookFunction, sizeof(HookFunction));
+	gBS->RestoreTPL(Tpl);
+}
+
 
 //
 // Shared function called by [bootmgfw|bootmgr]!ImgArch[Efi]StartBootApplication hooks to patch either winload.efi or bootmgr.efi
@@ -48,9 +61,11 @@ HookedBootManagerImgArchStartBootApplication(
 	IN VOID* ImageBase,
 	IN UINT32 ImageSize,
 	IN UINT32 BootOption,
+	IN BOOLEAN VistaOrSevenBootManager,
 	OUT PBL_RETURN_ARGUMENTS ReturnArguments,
 	IN VOID* /*t_ImgArchStartBootApplication_XX*/ OriginalFunction,
-	IN CONST UINT8* OriginalFunctionBytes
+	IN CONST UINT8* OriginalFunctionBytes,
+	IN VOID* HookFunction
 	)
 {
 	// Restore the original function bytes that we replaced with our hook
@@ -64,7 +79,7 @@ HookedBootManagerImgArchStartBootApplication(
 	INPUT_FILETYPE FileType = Unknown;
 	if (NtHeaders == NULL)
 	{
-		Print(L"\r\nHookedBootmanagerImgArchStartBootApplication: PE image at 0x%p with size 0x%lx is invalid!\r\nPress any key to continue anyway, or press ESC to reboot.\r\n",
+		Print(L"\r\nHookedBootmanagerImgArchStartBootApplication: PE image at 0x%p with size 0x%x is invalid!\r\nPress any key to continue anyway, or press ESC to reboot.\r\n",
 			ImageBase, ImageSize);
 		if (!WaitForKey())
 		{
@@ -83,29 +98,38 @@ HookedBootManagerImgArchStartBootApplication(
 		goto CallOriginal;
 	}
 
+	if (AppEntry == NULL)
+	{
+		Print(L"Boot manager supplied no application entry; skipping patch.\r\n");
+		goto CallOriginal;
+	}
+
 	// Print info
 	Print(L"[ %S!ImgArchStartBootApplication ]\r\n", (OriginalFunctionBytes == gBootmgrImgArchStartBootApplicationBackup ? L"bootmgr" : L"bootmgfw"));
 	Print(L"ImageBase: 0x%p\r\n", ImageBase);
-	Print(L"ImageSize: %lx\r\n", ImageSize);
+	Print(L"ImageSize: %x\r\n", ImageSize);
 	Print(L"File type: %S\r\n", FileTypeToString(FileType));
 	Print(L"EntryPoint: 0x%p\r\n", ((UINT8*)ImageBase + HEADER_FIELD(NtHeaders, AddressOfEntryPoint)));
 	Print(L"AppEntry:\r\n");
-	Print(L"  Signature: %a\r\n", AppEntry->Signature);
-	Print(L"  Flags: %lx\r\n", AppEntry->Flags);
+	CHAR8 Signature[sizeof(AppEntry->Signature) + 1];
+	CopyMem(Signature, AppEntry->Signature, sizeof(AppEntry->Signature));
+	Signature[sizeof(AppEntry->Signature)] = '\0';
+	Print(L"  Signature: %a\r\n", Signature);
+	Print(L"  Flags: %x\r\n", AppEntry->Flags);
 	Print(L"  GUID: %08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\r\n",
 		AppEntry->Guid.Data1, AppEntry->Guid.Data2, AppEntry->Guid.Data3,
 		AppEntry->Guid.Data4[0], AppEntry->Guid.Data4[1], AppEntry->Guid.Data4[2], AppEntry->Guid.Data4[3],
 		AppEntry->Guid.Data4[4], AppEntry->Guid.Data4[5], AppEntry->Guid.Data4[6], AppEntry->Guid.Data4[7]);
 #ifdef EFI_DEBUG
 	// Stuff likely no one cares about
-	Print(L"  Unknown: %lx %lx %lx %lx\r\n", AppEntry->Unknown[0], AppEntry->Unknown[1], AppEntry->Unknown[2], AppEntry->Unknown[3]);
+	Print(L"  Unknown: %x %x %x %x\r\n", AppEntry->Unknown[0], AppEntry->Unknown[1], AppEntry->Unknown[2], AppEntry->Unknown[3]);
 	Print(L"  BcdData:\r\n");
-	Print(L"    Type: %lx\r\n", AppEntry->BcdData.Type);
-	Print(L"    DataOffset: %lx\r\n", AppEntry->BcdData.DataOffset);
-	Print(L"    DataSize: %lx\r\n", AppEntry->BcdData.DataSize);
-	Print(L"    ListOffset: %lx\r\n", AppEntry->BcdData.ListOffset);
-	Print(L"    NextEntryOffset: %lx\r\n", AppEntry->BcdData.NextEntryOffset);
-	Print(L"    Empty: %lx\r\n", AppEntry->BcdData.Empty);
+	Print(L"    Type: %x\r\n", AppEntry->BcdData.Type);
+	Print(L"    DataOffset: %x\r\n", AppEntry->BcdData.DataOffset);
+	Print(L"    DataSize: %x\r\n", AppEntry->BcdData.DataSize);
+	Print(L"    ListOffset: %x\r\n", AppEntry->BcdData.ListOffset);
+	Print(L"    NextEntryOffset: %x\r\n", AppEntry->BcdData.NextEntryOffset);
+	Print(L"    Empty: %x\r\n", AppEntry->BcdData.Empty);
 #endif
 
 	if (FileType == WinloadEfi)
@@ -127,15 +151,22 @@ CallOriginal:
 	{
 		// Clear screen
 		gST->ConOut->EnableCursor(gST->ConOut, FALSE);
-		SetConsoleTextColour((UINTN)((OriginalAttribute >> 4) & 0x7), TRUE);
+		gST->ConOut->SetAttribute(gST->ConOut, OriginalAttribute);
+		gST->ConOut->ClearScreen(gST->ConOut);
 	}
 
-	// Call the original function to transfer execution to the boot application entry point; normally winload.efi!OslMain or bootmgr.efi!BmMain.
-	// If FileType != WinloadEfi && FileType != BootmgrEfi, no further patches will be applied because this is some other application being started.
-	CONST BOOLEAN VistaOrSevenBootManager = BootOption == MAX_UINT32;
-	return VistaOrSevenBootManager
+	// Boot applications may return to the menu after an error or a recovery step.
+	// Re-arm only if boot services still exist; a successful Windows boot never returns here.
+	CONST EFI_STATUS Status = VistaOrSevenBootManager
 		? ((t_ImgArchStartBootApplication_Vista)OriginalFunction)(AppEntry, ImageBase, ImageSize, ReturnArguments)
 		: ((t_ImgArchStartBootApplication_Eight)OriginalFunction)(AppEntry, ImageBase, ImageSize, BootOption, ReturnArguments);
+	if (gBS != NULL && !gEfiAtRuntime)
+	{
+		if (FileType == WinloadEfi)
+			ClearVbsPolicyOrReset();
+		InstallBootManagerInlineHook(OriginalFunction, HookFunction);
+	}
+	return Status;
 }
 
 //
@@ -155,10 +186,12 @@ HookedBootmgfwImgArchEfiStartBootApplication_Vista(
 	return HookedBootManagerImgArchStartBootApplication(AppEntry,
 														ImageBase,
 														ImageSize,
-														MAX_UINT32,
+														0,
+														TRUE,
 														ReturnArguments,
 														gOriginalBootmgfwImgArchStartBootApplication,
-														gBootmgfwImgArchStartBootApplicationBackup);
+														gBootmgfwImgArchStartBootApplicationBackup,
+														(VOID*)&HookedBootmgfwImgArchEfiStartBootApplication_Vista);
 }
 
 //
@@ -180,9 +213,11 @@ HookedBootmgfwImgArchStartBootApplication_Eight(
 														ImageBase,
 														ImageSize,
 														BootOption,
+														FALSE,
 														ReturnArguments,
 														gOriginalBootmgfwImgArchStartBootApplication,
-														gBootmgfwImgArchStartBootApplicationBackup);
+														gBootmgfwImgArchStartBootApplicationBackup,
+														(VOID*)&HookedBootmgfwImgArchStartBootApplication_Eight);
 }
 
 //
@@ -202,10 +237,12 @@ HookedBootmgrImgArchEfiStartBootApplication_Vista(
 	return HookedBootManagerImgArchStartBootApplication(AppEntry,
 														ImageBase,
 														ImageSize,
-														MAX_UINT32,
+														0,
+														TRUE,
 														ReturnArguments,
 														gOriginalBootmgrImgArchStartBootApplication,
-														gBootmgrImgArchStartBootApplicationBackup);
+														gBootmgrImgArchStartBootApplicationBackup,
+														(VOID*)&HookedBootmgrImgArchEfiStartBootApplication_Vista);
 }
 
 //
@@ -227,9 +264,11 @@ HookedBootmgrImgArchStartBootApplication_Eight(
 														ImageBase,
 														ImageSize,
 														BootOption,
+														FALSE,
 														ReturnArguments,
 														gOriginalBootmgrImgArchStartBootApplication,
-														gBootmgrImgArchStartBootApplicationBackup);
+														gBootmgrImgArchStartBootApplicationBackup,
+														(VOID*)&HookedBootmgrImgArchStartBootApplication_Eight);
 }
 
 //
@@ -267,23 +306,18 @@ PatchBootManager(
 
 	// Print file and version info
 	UINT16 MajorVersion = 0, MinorVersion = 0, BuildNumber = 0, Revision = 0;
-	Status = GetPeFileVersionInfo(ImageBase, &MajorVersion, &MinorVersion, &BuildNumber, &Revision, NULL);
+	Status = GetPeFileVersionInfo(ImageBase, ImageSize, &MajorVersion, &MinorVersion, &BuildNumber, &Revision, NULL);
 	if (EFI_ERROR(Status))
-		Print(L"\r\nPatchBootManager: WARNING: failed to obtain %S.efi version info. Status: %llx\r\n", ShortFileName, Status);
-	else
 	{
-		Print(L"\r\nPatching %S.efi v%u.%u.%u.%u...\r\n", ShortFileName, MajorVersion, MinorVersion, BuildNumber, Revision);
-
-		// Check if this is a supported boot manager version. All patches should work on all versions since Vista SP1,
-		// except for the ImgpFilterValidationFailure patch because this function only exists on Windows 7 and higher.
-		if (BuildNumber < 6001)
-		{
-			Print(L"\r\nPatchBootManager: ERROR: Unsupported %S.efi image version.\r\n"
-				L"The minimum supported boot manager version is Windows Vista SP1.\r\n"
-				L"It is recommended to use the Windows 10 boot manager even when running an older OS.\r\n", ShortFileName);
-			Status = EFI_UNSUPPORTED;
-			goto Exit;
-		}
+		Print(L"\r\nPatchBootManager: cannot determine %S.efi version (%r).\r\n", ShortFileName, Status);
+		goto Exit;
+	}
+	Print(L"\r\nPatching %S.efi v%u.%u.%u.%u...\r\n", ShortFileName, MajorVersion, MinorVersion, BuildNumber, Revision);
+	if (BuildNumber < 6001)
+	{
+		Print(L"\r\nPatchBootManager: %S.efi requires Windows Vista SP1 or newer.\r\n", ShortFileName);
+		Status = EFI_UNSUPPORTED;
+		goto Exit;
 	}
 
 	// Find [bootmgfw|bootmgr]!ImgArch[Efi]StartBootApplication
@@ -324,16 +358,8 @@ PatchBootManager(
 	Print(L"\r\nFound %S!%S at 0x%p.\r\n", ShortFileName, FunctionName, (VOID*)OriginalAddress);
 	Print(L"Hooked%S%S at 0x%p.\r\n", (PatchingBootmgrEfi ? L"Bootmgr" : L"Bootmgfw"), FunctionName, HookAddress);
 
-	CONST EFI_TPL Tpl = gBS->RaiseTPL(TPL_HIGH_LEVEL); // Note: implies cli
-
-	// Backup original function prologue
 	CopyMem(BackupAddress, (VOID*)OriginalAddress, sizeof(gHookTemplate));
-
-	// Place faux call (push addr, ret) at the start of the function to transfer execution to our hook
-	CopyWpMem((VOID*)OriginalAddress, gHookTemplate, sizeof(gHookTemplate));
-	CopyWpMem((UINT8*)OriginalAddress + gHookTemplateAddressOffset, (UINTN*)&HookAddress, sizeof(UINTN));
-
-	gBS->RestoreTPL(Tpl);
+	InstallBootManagerInlineHook((VOID*)OriginalAddress, HookAddress);
 
 	// Patch ImgpValidateImageHash to allow custom boot loaders. This is completely
 	// optional (unless booting a custom winload.efi), and failures are ignored
@@ -372,6 +398,5 @@ Exit:
 		}
 	}
 
-	// Return success, because even if the patch failed, the user chose not to reboot above
-	return EFI_SUCCESS;
+	return Status;
 }

@@ -42,6 +42,29 @@ class ReleaseNotesTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertIn(f'VALUE "{field}", "{version}"', resource)
 
+    def test_tag_metadata_gate_rejects_mismatched_release(self):
+        scratch = ROOT / ".local"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="release-metadata-", dir=scratch) as directory:
+            work = Path(directory)
+            files = ("EfiMiragePkg.dec", "EfiMiragePkg.dsc", "EfiMirageDxe/EfiMirageDxe.inf",
+                     "Application/Loader/Loader.inf", "Application/SecureBootTest/SecureBootTest.inf",
+                     "Application/SecureBootRuntimeTest/SecureBootRuntimeTest.inf",
+                     "Application/EfiDSEFix/src/resource.rc")
+            for name in files:
+                (work / name).parent.mkdir(parents=True, exist_ok=True)
+                (work / name).write_text((ROOT / name).read_text())
+            version = re.search(r"(?m)^\s*PACKAGE_VERSION\s*=\s*(\d+\.\d+\.\d+)",
+                                (work / files[0]).read_text())[1]
+            release_notes.verify_metadata(work, version)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                release_notes.verify_metadata(work, "9.9.9")
+            resource = work / files[-1]
+            resource.write_text(resource.read_text().replace(f'VALUE "ProductVersion", "{version}"',
+                                                        'VALUE "ProductVersion", "9.9.9"'))
+            with self.assertRaisesRegex(ValueError, "resource.rc ProductVersion"):
+                release_notes.verify_metadata(work, version)
+
     def test_exact_section_excludes_unreleased_and_other_versions(self):
         changelog = """# Changelog
 
@@ -104,7 +127,9 @@ class ReleaseNotesTests(unittest.TestCase):
                          "- Feature.\n")
 
     def test_cli_outputs_only_notes_and_reports_failures(self):
-        with tempfile.TemporaryDirectory(prefix="release-notes-test-") as directory:
+        scratch = ROOT / ".local"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="release-notes-test-", dir=scratch) as directory:
             work = Path(directory)
             (work / "CHANGELOG.md").write_text("\ufeff## [2.0.0]\n\n- Feature.\n", encoding="utf-8")
             result = subprocess.run([sys.executable, str(SCRIPT), "--", "2.0.0"], cwd=work,

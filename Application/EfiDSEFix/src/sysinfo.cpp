@@ -50,16 +50,64 @@ PrintCodeIntegrityOptions(
 	}
 }
 
+static
+NTSTATUS
+TrackQueryStatus(
+	_In_ NTSTATUS Status,
+	_Inout_ PNTSTATUS FirstError
+	)
+{
+	if (!NT_SUCCESS(Status) && NT_SUCCESS(*FirstError))
+		*FirstError = Status;
+	return Status;
+}
+
+static
+NTSTATUS
+PrintDmaProtectionState(
+	)
+{
+	NTSTATUS FirstError = STATUS_SUCCESS;
+	SYSTEM_VSM_PROTECTION_INFORMATION Dma = {};
+	NTSTATUS Status = NtQuerySystemInformation(static_cast<SYSTEM_INFORMATION_CLASS>(0xA9), &Dma, sizeof(Dma), nullptr);
+	if (NT_SUCCESS(Status))
+		Printf(L"SystemDmaProtectionInformation:     available %u, in use %u\n",
+			Dma.DmaProtectionsAvailable, Dma.DmaProtectionsInUse);
+	else if (Status == STATUS_INVALID_INFO_CLASS)
+		Printf(L"SystemDmaProtectionInformation:     unavailable on this Windows build\n");
+	else
+	{
+		Printf(L"SystemDmaProtectionInformation:     error 0x%08lX\n", Status);
+		FirstError = Status;
+	}
+
+	SYSTEM_DMA_GUARD_POLICY_INFORMATION Guard = {};
+	Status = NtQuerySystemInformation(SystemDmaGuardPolicyInformation, &Guard, sizeof(Guard), nullptr);
+	if (NT_SUCCESS(Status))
+		Printf(L"SystemDmaGuardPolicyInformation:    enabled %u\n", Guard.DmaGuardPolicyEnabled);
+	else if (Status == STATUS_INVALID_INFO_CLASS)
+		Printf(L"SystemDmaGuardPolicyInformation:    unavailable on this Windows build\n");
+	else
+	{
+		Printf(L"SystemDmaGuardPolicyInformation:    error 0x%08lX\n", Status);
+		if (NT_SUCCESS(FirstError))
+			FirstError = Status;
+	}
+
+	return FirstError;
+}
+
 NTSTATUS
 DumpSystemInformation(
 	)
 {
+	NTSTATUS FirstError = STATUS_SUCCESS;
 	SYSTEM_BOOT_ENVIRONMENT_INFORMATION BootInfo = {};
 	NTSTATUS Status = NtQuerySystemInformation(SystemBootEnvironmentInformation,
 												&BootInfo,
 												sizeof(BootInfo),
 												nullptr);
-	if (!NT_SUCCESS(Status))
+	if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 		Printf(L"SystemBootEnvironmentInformation: error %08lX\n\n", Status);
 	else
 	{
@@ -75,33 +123,56 @@ DumpSystemInformation(
 										0,
 										&Size);
 	if (Status != STATUS_INFO_LENGTH_MISMATCH)
+	{
+		TrackQueryStatus(Status, &FirstError);
 		Printf(L"SystemModuleInformation: %08lX\n\n", Status);
+	}
 	else
 	{
-		const PRTL_PROCESS_MODULES ModuleInfo = static_cast<PRTL_PROCESS_MODULES>(
-			RtlAllocateHeap(RtlProcessHeap(), HEAP_ZERO_MEMORY, 2 * static_cast<SIZE_T>(Size)));
-		Status = NtQuerySystemInformation(SystemModuleInformation,
-										ModuleInfo,
-										2 * Size,
-										nullptr);
-		if (!NT_SUCCESS(Status))
-			Printf(L"SystemModuleInformation: %08lX\n\n", Status);
+		if (Size < offsetof(RTL_PROCESS_MODULES, Modules) || Size > ULONG_MAX / 2)
+			Status = STATUS_INFO_LENGTH_MISMATCH;
 		else
 		{
-			const PRTL_PROCESS_MODULE_INFORMATION Ntoskrnl = &ModuleInfo->Modules[0];
-			Printf(L"SystemModuleInformation:\n\t- Kernel: %S (%S)\n\n",
-				reinterpret_cast<PCCH>(Ntoskrnl->FullPathName + Ntoskrnl->OffsetToFileName),
-				reinterpret_cast<PCCH>(Ntoskrnl->FullPathName));
+			const ULONG Capacity = 2 * Size;
+			const PRTL_PROCESS_MODULES ModuleInfo = static_cast<PRTL_PROCESS_MODULES>(
+				RtlAllocateHeap(RtlProcessHeap(), HEAP_ZERO_MEMORY, Capacity));
+			ULONG ReturnedSize = 0;
+			Status = ModuleInfo == nullptr ? STATUS_NO_MEMORY :
+				NtQuerySystemInformation(SystemModuleInformation, ModuleInfo, Capacity, &ReturnedSize);
+			if (NT_SUCCESS(Status) &&
+				(ReturnedSize < offsetof(RTL_PROCESS_MODULES, Modules) || ReturnedSize > Capacity ||
+				 ModuleInfo->NumberOfModules >
+				 (ReturnedSize - offsetof(RTL_PROCESS_MODULES, Modules)) / sizeof(ModuleInfo->Modules[0])))
+				Status = STATUS_INFO_LENGTH_MISMATCH;
+			if (NT_SUCCESS(Status) && ModuleInfo->NumberOfModules == 0)
+				Status = STATUS_NOT_FOUND;
+			if (NT_SUCCESS(Status))
+			{
+				const PRTL_PROCESS_MODULE_INFORMATION Kernel = &ModuleInfo->Modules[0];
+				if (Kernel->OffsetToFileName >= sizeof(Kernel->FullPathName) ||
+				    memchr(Kernel->FullPathName, 0, sizeof(Kernel->FullPathName)) == nullptr ||
+				    memchr(Kernel->FullPathName + Kernel->OffsetToFileName, 0,
+				           sizeof(Kernel->FullPathName) - Kernel->OffsetToFileName) == nullptr)
+					Status = STATUS_INFO_LENGTH_MISMATCH;
+				else
+					Printf(L"SystemModuleInformation:\n\t- Kernel: %S (%S)\n\n",
+						reinterpret_cast<PCCH>(Kernel->FullPathName + Kernel->OffsetToFileName),
+						reinterpret_cast<PCCH>(Kernel->FullPathName));
+			}
+			if (ModuleInfo != nullptr)
+				RtlFreeHeap(RtlProcessHeap(), 0, ModuleInfo);
 		}
-		RtlFreeHeap(RtlProcessHeap(), 0, ModuleInfo);
+		if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
+			Printf(L"SystemModuleInformation: %08lX\n\n", Status);
 	}
 
-	SYSTEM_CODEINTEGRITY_INFORMATION CodeIntegrityInfo = { sizeof(SYSTEM_CODEINTEGRITY_INFORMATION) };
+	SYSTEM_CODEINTEGRITY_INFORMATION CodeIntegrityInfo = {};
+	CodeIntegrityInfo.Length = sizeof(CodeIntegrityInfo);
 	Status = NtQuerySystemInformation(SystemCodeIntegrityInformation,
 										&CodeIntegrityInfo,
 										sizeof(CodeIntegrityInfo),
 										nullptr);
-	if (!NT_SUCCESS(Status))
+	if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 		Printf(L"SystemCodeIntegrityInformation: error %08lX\n\n", Status);
 	else
 	{
@@ -110,12 +181,12 @@ DumpSystemInformation(
 		PrintCodeIntegrityOptions(CodeIntegrityInfo.CodeIntegrityOptions);
 	}
 
-	SYSTEM_KERNEL_DEBUGGER_INFORMATION KernelDebuggerInfo = { 0 };
+	SYSTEM_KERNEL_DEBUGGER_INFORMATION KernelDebuggerInfo = {};
 	Status = NtQuerySystemInformation(SystemKernelDebuggerInformation,
 										&KernelDebuggerInfo,
 										sizeof(KernelDebuggerInfo),
 										nullptr);
-	if (!NT_SUCCESS(Status))
+	if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 		Printf(L"\nSystemKernelDebuggerInformation: error %08lX\n\n", Status);
 	else
 		Printf(L"\nSystemKernelDebuggerInformation:\n\t- KernelDebuggerEnabled: %hhu\n\t- KernelDebuggerNotPresent: %hhu\n\n",
@@ -123,12 +194,12 @@ DumpSystemInformation(
 
 	if ((RtlNtMajorVersion() >= 6 && RtlNtMinorVersion() >= 3) || RtlNtMajorVersion() > 6)
 	{
-		SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX KernelDebuggerInfoEx = { 0 };
+		SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX KernelDebuggerInfoEx = {};
 		Status = NtQuerySystemInformation(SystemKernelDebuggerInformationEx,
 											&KernelDebuggerInfoEx,
 											sizeof(KernelDebuggerInfoEx),
 											nullptr);
-		if (!NT_SUCCESS(Status))
+		if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 			Printf(L"SystemKernelDebuggerInformationEx: error %08lX\n\n", Status);
 		else
 			Printf(L"SystemKernelDebuggerInformationEx:\n\t- DebuggerAllowed: %hhu\n\t- DebuggerEnabled: %hhu\n\t- DebuggerPresent: %hhu\n\n",
@@ -145,28 +216,28 @@ DumpSystemInformation(
 											&KernelDebuggerFlags,
 											sizeof(KernelDebuggerFlags),
 											nullptr);
-		if (!NT_SUCCESS(Status))
+		if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 			Printf(L"SystemKernelDebuggerFlags: error %08lX\n\n", Status);
 		else
 			Printf(L"SystemKernelDebuggerFlags: 0x%02hhX\n\n", KernelDebuggerFlags);
 
-		SYSTEM_CODEINTEGRITYPOLICY_INFORMATION CodeIntegrityPolicyInfo = { 0 };
+		SYSTEM_CODEINTEGRITYPOLICY_INFORMATION CodeIntegrityPolicyInfo = {};
 		Status = NtQuerySystemInformation(SystemCodeIntegrityPolicyInformation,
 											&CodeIntegrityPolicyInfo,
 											sizeof(CodeIntegrityPolicyInfo),
 											nullptr);
-		if (!NT_SUCCESS(Status))
+		if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 			Printf(L"SystemCodeIntegrityPolicyInformation: error %08lX\n\n", Status);
 		else
 			Printf(L"SystemCodeIntegrityPolicyInformation:\n\t- Options: 0x%04lX\n\t- HVCIOptions: 0x%04lX\n\n",
 				CodeIntegrityPolicyInfo.Options, CodeIntegrityPolicyInfo.HVCIOptions);
 
-		SYSTEM_ISOLATED_USER_MODE_INFORMATION IumInfo = { 0 };
+		SYSTEM_ISOLATED_USER_MODE_INFORMATION IumInfo = {};
 		Status = NtQuerySystemInformation(SystemIsolatedUserModeInformation,
 											&IumInfo,
 											sizeof(IumInfo),
 											nullptr);
-		if (!NT_SUCCESS(Status))
+		if (!NT_SUCCESS(TrackQueryStatus(Status, &FirstError)))
 			Printf(L"SystemIsolatedUserModeInformation: error %08lX\n\n", Status);
 		else
 			Printf(L"SystemIsolatedUserModeInformation:\n\t- SecureKernelRunning: %hhu\n\t- HvciEnabled: %hhu\n\t- HvciStrictMode: %hhu\n"
@@ -175,7 +246,8 @@ DumpSystemInformation(
 				IumInfo.EncryptionKeyAvailable, IumInfo.TrustletRunning, IumInfo.HvciDisableAllowed);
 	}
 
-	return Status;
+	TrackQueryStatus(PrintDmaProtectionState(), &FirstError);
+	return FirstError;
 }
 
 //
@@ -325,7 +397,8 @@ NTSTATUS
 ReportVbsState(
 	)
 {
-	SYSTEM_CODEINTEGRITY_INFORMATION Ci = { sizeof(SYSTEM_CODEINTEGRITY_INFORMATION) };
+	SYSTEM_CODEINTEGRITY_INFORMATION Ci = {};
+	Ci.Length = sizeof(Ci);
 	NTSTATUS Status = NtQuerySystemInformation(SystemCodeIntegrityInformation, &Ci, sizeof(Ci), nullptr);
 	if (NT_SUCCESS(Status))
 	{
@@ -356,6 +429,8 @@ ReportVbsState(
 	{
 		Printf(L"SystemIsolatedUserModeInformation:   error 0x%08lX\n", Status);
 	}
+
+	PrintDmaProtectionState();
 
 	ULONG HvciState = ULONG_MAX;
 	if (NT_SUCCESS(ReadRegistryDword(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\CI\\State",
@@ -389,7 +464,8 @@ ReportVbsState(
 											&State,
 											&StateSize,
 											&StateAttributes);
-	if (NT_SUCCESS(Status) && StateSize == sizeof(State) && State.Magic == EFIMIRAGE_STATE_MAGIC)
+	if (NT_SUCCESS(Status) && StateSize == sizeof(State) && State.Magic == EFIMIRAGE_STATE_MAGIC &&
+		State.Version == EFIMIRAGE_STATE_VERSION)
 		Printf(L"EfiMirage state:                     flags 0x%lX (fake VBS %u)\n",
 			State.Flags, (State.Flags & EFIMIRAGE_STATE_FLAG_FAKE_VBS) != 0);
 	else
@@ -431,34 +507,69 @@ CreateVolatileCiState(
 		if ((Flags.KeyFlags & REG_OPTION_VOLATILE) == 0)
 		{
 			// Do not discard any other CI state while replacing a persistent key.
-			union
+			Status = NtQueryKey(Key, KeyFullInformation, nullptr, 0, &ResultLength);
+			if (Status != STATUS_BUFFER_TOO_SMALL && Status != STATUS_BUFFER_OVERFLOW)
 			{
-				KEY_FULL_INFORMATION Info;
-				UCHAR Buffer[256];
-			} Full = {};
-			Status = NtQueryKey(Key, KeyFullInformation, &Full, sizeof(Full), &ResultLength);
+				NtClose(Key);
+				return Status;
+			}
+			if (ResultLength < offsetof(KEY_FULL_INFORMATION, Class) || ResultLength > 65536)
+			{
+				NtClose(Key);
+				return STATUS_INVALID_BUFFER_SIZE;
+			}
+			PKEY_FULL_INFORMATION Full = static_cast<PKEY_FULL_INFORMATION>(
+				RtlAllocateHeap(RtlProcessHeap(), 0, ResultLength));
+			if (Full == nullptr)
+			{
+				NtClose(Key);
+				return STATUS_NO_MEMORY;
+			}
+			Status = NtQueryKey(Key, KeyFullInformation, Full, ResultLength, &ResultLength);
+			const BOOLEAN HasOtherEntries = NT_SUCCESS(Status) && (Full->SubKeys != 0 || Full->Values > 1);
+			const BOOLEAN HasValue = NT_SUCCESS(Status) && Full->Values == 1;
+			RtlFreeHeap(RtlProcessHeap(), 0, Full);
 			if (!NT_SUCCESS(Status))
 			{
 				NtClose(Key);
 				return Status;
 			}
-			if (Full.Info.SubKeys != 0 || Full.Info.Values > 1)
+			if (HasOtherEntries)
 			{
 				NtClose(Key);
 				Printf(L"CI\\State contains other entries; cannot replace it as volatile.\n");
 				return STATUS_NOT_SUPPORTED;
 			}
-			if (Full.Info.Values == 1)
+			if (HasValue)
 			{
 				UNICODE_STRING ValueName;
 				RtlInitUnicodeString(&ValueName, L"HVCIEnabled");
 				UCHAR ValueBuffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
 				Status = NtQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
 					ValueBuffer, sizeof(ValueBuffer), &ResultLength);
+				if (Status == STATUS_BUFFER_OVERFLOW || Status == STATUS_BUFFER_TOO_SMALL)
+				{
+					NtClose(Key);
+					Printf(L"CI\\State\\HVCIEnabled is not a DWORD; cannot replace it as volatile.\n");
+					return STATUS_NOT_SUPPORTED;
+				}
+				if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+				{
+					NtClose(Key);
+					Printf(L"CI\\State contains another value; cannot replace it as volatile.\n");
+					return STATUS_NOT_SUPPORTED;
+				}
 				if (!NT_SUCCESS(Status))
 				{
 					NtClose(Key);
-					Printf(L"CI\\State contains other entries; cannot replace it as volatile.\n");
+					return Status;
+				}
+				const PKEY_VALUE_PARTIAL_INFORMATION Value =
+					reinterpret_cast<PKEY_VALUE_PARTIAL_INFORMATION>(ValueBuffer);
+				if (Value->Type != REG_DWORD || Value->DataLength != sizeof(ULONG))
+				{
+					NtClose(Key);
+					Printf(L"CI\\State\\HVCIEnabled is not a DWORD; cannot replace it as volatile.\n");
 					return STATUS_NOT_SUPPORTED;
 				}
 			}
@@ -507,6 +618,34 @@ ApplyVbsState(
 
 	PCWSTR DeviceGuard = L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceGuard";
 	PCWSTR Scenario = L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity";
+	UNICODE_STRING DeviceGuardPath;
+	RtlInitUnicodeString(&DeviceGuardPath, DeviceGuard);
+	OBJECT_ATTRIBUTES DeviceGuardAttributes;
+	InitializeObjectAttributes(&DeviceGuardAttributes, &DeviceGuardPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	HANDLE DeviceGuardKey = nullptr;
+	ULONG Disposition = 0;
+	NTSTATUS ScenarioStatus = NtCreateKey(&DeviceGuardKey, KEY_CREATE_SUB_KEY,
+		&DeviceGuardAttributes, 0, nullptr, REG_OPTION_NON_VOLATILE, &Disposition);
+	if (!NT_SUCCESS(ScenarioStatus))
+	{
+		Printf(L"Cannot create DeviceGuard: 0x%08lX\n", ScenarioStatus);
+		return ScenarioStatus;
+	}
+	NtClose(DeviceGuardKey);
+
+	UNICODE_STRING ScenariosPath;
+	RtlInitUnicodeString(&ScenariosPath, L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios");
+	OBJECT_ATTRIBUTES ScenarioAttributes;
+	InitializeObjectAttributes(&ScenarioAttributes, &ScenariosPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	HANDLE Scenarios = nullptr;
+	ScenarioStatus = NtCreateKey(&Scenarios, KEY_CREATE_SUB_KEY,
+		&ScenarioAttributes, 0, nullptr, REG_OPTION_NON_VOLATILE, &Disposition);
+	if (!NT_SUCCESS(ScenarioStatus))
+	{
+		Printf(L"Cannot create DeviceGuard\\Scenarios: 0x%08lX\n", ScenarioStatus);
+		return ScenarioStatus;
+	}
+	NtClose(Scenarios);
 
 	struct
 	{

@@ -69,16 +69,21 @@ STATIC CONST UINT8 SigSeCodeIntegrityQueryInformation[] = {
 	0x74, 0xCC												// jz XX
 };
 
-// Patched SeCodeIntegrityQueryInformation which reports that DSE is enabled. The options
-// immediate is filled in at patch time: 1 normally, or the observed Windows 11 value with the
-// HVCI bits added when VBS emulation is on.
+// Preserve the query's exact 8-byte length contract and its optional return-length pointer.
+// Non-conforming requests return STATUS_INFO_LENGTH_MISMATCH and report the required length.
 STATIC CONST UINT8 SeCodeIntegrityQueryInformationPatchTemplate[] = {
-	0x41, 0xC7, 0x00, 0x08, 0x00, 0x00, 0x00,				// mov dword ptr [r8], 8
-	0x33, 0xC0,												// xor eax, eax
-	0xC7, 0x41, 0x04, 0xCC, 0xCC, 0xCC, 0xCC,				// mov dword ptr [rcx+4], <options>
-	0xC3													// ret
+	0x83, 0xFA, 0x08, 0x75, 0x20,						// cmp edx, 8; jne mismatch
+	0x48, 0x85, 0xC9, 0x74, 0x1B,						// test rcx, rcx; jz mismatch
+	0x83, 0x39, 0x08, 0x75, 0x16,						// cmp dword ptr [rcx], 8; jne mismatch
+	0x4D, 0x85, 0xC0, 0x74, 0x07,						// test r8, r8; jz write_options
+	0x41, 0xC7, 0x00, 0x08, 0x00, 0x00, 0x00,	// mov dword ptr [r8], 8
+	0xC7, 0x41, 0x04, 0xCC, 0xCC, 0xCC, 0xCC,	// mov dword ptr [rcx+4], <options>
+	0x31, 0xC0, 0xC3,								// xor eax, eax; ret
+	0x4D, 0x85, 0xC0, 0x74, 0x07,						// mismatch: test r8, r8; jz status
+	0x41, 0xC7, 0x00, 0x08, 0x00, 0x00, 0x00,	// mov dword ptr [r8], 8
+	0xB8, 0x04, 0x00, 0x00, 0xC0, 0xC3		// mov eax, STATUS_INFO_LENGTH_MISMATCH; ret
 };
-#define SECI_OPTIONS_IMMEDIATE_OFFSET 12
+#define SECI_OPTIONS_IMMEDIATE_OFFSET 30
 
 // Code integrity options as reported by a stock Windows 11 24H2+ machine:
 // ENABLED | UMCI_ENABLED | WHQL_ENFORCEMENT | WHQL_AUDITMODE. The HVCI bits are added on top.
@@ -141,42 +146,32 @@ STATIC CONST UINT8 HypervisorInformationVbsBytePatch[] = {
 STATIC
 EFI_STATUS
 EFIAPI
-FakeHypervisorInformation(
+FindHypervisorInformationPatch(
 	IN CONST UINT8* ImageBase,
-	IN PEFI_IMAGE_NT_HEADERS NtHeaders
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	OUT UINT8** Found
 	)
 {
-	PEFI_IMAGE_SECTION_HEADER PageSection = NULL;
-	PEFI_IMAGE_SECTION_HEADER Section = IMAGE_FIRST_SECTION(NtHeaders);
-	for (UINT16 i = 0; i < NtHeaders->FileHeader.NumberOfSections; ++i)
-	{
-		CHAR8 SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME + 1];
-		CopyMem(SectionName, Section->Name, EFI_IMAGE_SIZEOF_SHORT_NAME);
-		SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME] = '\0';
-		if (AsciiStrCmp(SectionName, "PAGE") == 0)
-		{
-			PageSection = Section;
-			break;
-		}
-		Section++;
-	}
-	if (PageSection == NULL)
-		return EFI_NOT_FOUND;
+	VOID* Match = NULL;
+	CONST EFI_STATUS Status = FindUniquePattern(SigHypervisorInformationVbsByte, 0xCC,
+		sizeof(SigHypervisorInformationVbsByte), ImageBase + PageSection->VirtualAddress,
+		PageSection->SizeOfRawData, &Match);
+	if (!EFI_ERROR(Status))
+		*Found = (UINT8*)Match;
+	return Status;
+}
 
-	VOID* Found = NULL;
-	CONST EFI_STATUS Status = FindPattern(SigHypervisorInformationVbsByte,
-										0xCC,
-										sizeof(SigHypervisorInformationVbsByte),
-										ImageBase + PageSection->VirtualAddress,
-										PageSection->SizeOfRawData,
-										&Found);
-	if (EFI_ERROR(Status))
-		return Status;
-
+STATIC
+VOID
+EFIAPI
+ApplyHypervisorInformationPatch(
+	IN CONST UINT8* ImageBase,
+	IN UINT8* Found
+	)
+{
 	CopyWpMem(Found, HypervisorInformationVbsBytePatch, sizeof(HypervisorInformationVbsBytePatch));
-	PRINT_KERNEL_PATCH_MSG(L"    Patched ExpQuerySystemInformation(5B) [RVA: 0x%X].\r\n",
-		(UINT32)((UINT8*)Found - ImageBase));
-	return EFI_SUCCESS;
+	PRINT_KERNEL_PATCH_MSG(L"    Patched SystemHypervisorInformation(0x5B) [RVA: 0x%X].\r\n",
+		(UINT32)(Found - ImageBase));
 }
 
 //
@@ -216,32 +211,14 @@ EFI_STATUS
 EFIAPI
 FakeDmaProtectionAvailable(
 	IN CONST UINT8* ImageBase,
-	IN PEFI_IMAGE_NT_HEADERS NtHeaders
+	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
+	IN PEFI_IMAGE_SECTION_HEADER PageSection
 	)
 {
-	PEFI_IMAGE_SECTION_HEADER PageSection = NULL;
-	PEFI_IMAGE_SECTION_HEADER Section = IMAGE_FIRST_SECTION(NtHeaders);
-	for (UINT16 i = 0; i < NtHeaders->FileHeader.NumberOfSections; ++i)
-	{
-		CHAR8 SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME + 1];
-		CopyMem(SectionName, Section->Name, EFI_IMAGE_SIZEOF_SHORT_NAME);
-		SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME] = '\0';
-		if (AsciiStrCmp(SectionName, "PAGE") == 0)
-		{
-			PageSection = Section;
-			break;
-		}
-		Section++;
-	}
-	if (PageSection == NULL)
-	{
-		return EFI_NOT_FOUND;
-	}
-
 	VOID* Found = NULL;
 	CONST UINT8* CONST Base = ImageBase + PageSection->VirtualAddress;
 	CONST UINT32 Size = PageSection->SizeOfRawData;
-	CONST EFI_STATUS Status = FindPattern(SigDmaCopyCall, 0xCC, sizeof(SigDmaCopyCall),
+	CONST EFI_STATUS Status = FindUniquePattern(SigDmaCopyCall, 0xCC, sizeof(SigDmaCopyCall),
 										Base, Size, &Found);
 	if (EFI_ERROR(Status))
 	{
@@ -251,7 +228,7 @@ FakeDmaProtectionAvailable(
 	UINT8* CONST CopyCall = (UINT8*)Found;
 
 	VOID* GuardFound = NULL;
-	CONST EFI_STATUS GuardStatus = FindPattern(SigDmaGuardPolicyByte, 0xCC,
+	CONST EFI_STATUS GuardStatus = FindUniquePattern(SigDmaGuardPolicyByte, 0xCC,
 											sizeof(SigDmaGuardPolicyByte), Base, Size, &GuardFound);
 	if (EFI_ERROR(GuardStatus))
 	{
@@ -259,9 +236,28 @@ FakeDmaProtectionAvailable(
 	}
 	UINT8* CONST GuardByte = (UINT8*)GuardFound;
 
+	// The 0xCA case lives in ExpQuerySystemInformation; the 0xA9 copy is in its own helper.
+	VOID* QueryCase = NULL;
+	CONST EFI_STATUS QueryStatus = FindUniquePattern(SigIsolatedUserModeQueryCase, 0xCC,
+		sizeof(SigIsolatedUserModeQueryCase), Base, Size, &QueryCase);
+	if (EFI_ERROR(QueryStatus))
+		return QueryStatus;
+	UINT8* CONST QueryFunction = FindFunctionStart(ImageBase, NtHeaders, QueryCase);
+	UINT8* CONST CopyFunction = FindFunctionStart(ImageBase, NtHeaders, CopyCall);
+	if (QueryFunction == NULL || CopyFunction == NULL || CopyFunction == QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders, GuardByte) != QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders,
+			GuardByte + sizeof(DmaGuardPolicyPatch) - 1) != QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders,
+			CopyCall + sizeof(SigDmaCopyCall) - 1) != CopyFunction)
+		return EFI_UNSUPPORTED;
+
 	INT32 CopyRel = 0;
 	CopyMem(&CopyRel, CopyCall + 1, sizeof(CopyRel));
-	UINT8* CONST Memcpy = CopyCall + 5 + CopyRel;
+	CONST INT64 MemcpyRva = (INT64)(CopyCall - ImageBase) + 5 + CopyRel;
+	if (MemcpyRva < 0 || (UINT64)MemcpyRva >= HEADER_FIELD(NtHeaders, SizeOfImage))
+		return EFI_UNSUPPORTED;
+	UINT8* CONST Memcpy = (UINT8*)ImageBase + MemcpyRva;
 
 	// The stub goes into the int3 padding immediately after the query function, within 0x400
 	// bytes of the call. Scanning forward keeps it out of unrelated padding elsewhere in PAGE.
@@ -299,8 +295,8 @@ FakeDmaProtectionAvailable(
 	CopyWpMem(CopyCall + 1, &CallRel, sizeof(CallRel));
 	CopyWpMem(GuardByte, DmaGuardPolicyPatch, sizeof(DmaGuardPolicyPatch));
 
-	PRINT_KERNEL_PATCH_MSG(L"    Patched SystemDmaProtectionInformation(0xA9) [RVA: 0x%X, stub: 0x%X].\r\n",
-		(UINT32)(CopyCall - ImageBase), (UINT32)(Cave - ImageBase));
+	PRINT_KERNEL_PATCH_MSG(L"    Patched DMA queries (0xA9: 0x%X, 0xCA: 0x%X, stub: 0x%X).\r\n",
+		(UINT32)(CopyCall - ImageBase), (UINT32)(GuardByte - ImageBase), (UINT32)(Cave - ImageBase));
 	return EFI_SUCCESS;
 }
 
@@ -312,68 +308,65 @@ FakeDmaProtectionAvailable(
 STATIC
 EFI_STATUS
 EFIAPI
-FakeIsolatedUserModeInformation(
+FindIsolatedUserModeInformationPatch(
 	IN CONST UINT8* ImageBase,
-	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
-	IN UINT8 Mode
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	OUT UINT8** Case,
+	OUT UINT8** Success,
+	OUT UINT8** Tail
 	)
 {
-	PEFI_IMAGE_SECTION_HEADER PageSection = NULL;
-	PEFI_IMAGE_SECTION_HEADER Section = IMAGE_FIRST_SECTION(NtHeaders);
-	for (UINT16 i = 0; i < NtHeaders->FileHeader.NumberOfSections; ++i)
-	{
-		CHAR8 SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME + 1];
-		CopyMem(SectionName, Section->Name, EFI_IMAGE_SIZEOF_SHORT_NAME);
-		SectionName[EFI_IMAGE_SIZEOF_SHORT_NAME] = '\0';
-		if (AsciiStrCmp(SectionName, "PAGE") == 0)
-		{
-			PageSection = Section;
-			break;
-		}
-		Section++;
-	}
-	if (PageSection == NULL)
-		return EFI_NOT_FOUND;
-
 	CONST UINT8* Base = ImageBase + PageSection->VirtualAddress;
 	CONST UINT32 Size = PageSection->SizeOfRawData;
 	VOID* Found = NULL;
-	CONST EFI_STATUS Status = FindPattern(SigIsolatedUserModeQueryCase, 0xCC,
-										sizeof(SigIsolatedUserModeQueryCase), Base, Size, &Found);
+	EFI_STATUS Status = FindUniquePattern(SigIsolatedUserModeQueryCase, 0xCC,
+		sizeof(SigIsolatedUserModeQueryCase), Base, Size, &Found);
 	if (EFI_ERROR(Status))
 		return Status;
 
-	CONST UINT8* CaseStart = (UINT8*)Found;
-	CONST UINTN CaseOffset = (UINTN)(CaseStart - Base);
-	if ((INT8)CaseStart[13] < 0)
+	*Case = (UINT8*)Found;
+	CONST UINTN CaseOffset = (UINTN)(*Case - Base);
+	if ((INT8)(*Case)[13] < 0)
 		return EFI_UNSUPPORTED;
-	CONST UINTN SuccessOffset = CaseOffset + 14 + CaseStart[13];
+	CONST UINTN SuccessOffset = CaseOffset + 14 + (*Case)[13];
 	if (SuccessOffset < CaseOffset + sizeof(SigIsolatedUserModeQueryCase) ||
 		SuccessOffset > Size || sizeof(IsolatedUserModeStub) > Size - SuccessOffset)
 		return EFI_UNSUPPORTED;
-	UINT8* Success = (UINT8*)Base + SuccessOffset;
+	*Success = (UINT8*)Base + SuccessOffset;
 
 	VOID* TailFound = NULL;
 	CONST UINT32 SearchSize = (UINT32)MIN((UINTN)0x200, Size - SuccessOffset);
 	if (SearchSize <= sizeof(SigIsolatedUserModeQueryTail))
 		return EFI_NOT_FOUND;
-	CONST EFI_STATUS TailStatus = FindPattern(SigIsolatedUserModeQueryTail, 0xCC,
-										sizeof(SigIsolatedUserModeQueryTail), Success, SearchSize, &TailFound);
-	if (EFI_ERROR(TailStatus))
-		return TailStatus;
-	if ((UINT8*)TailFound < Success + sizeof(IsolatedUserModeStub))
+	Status = FindUniquePattern(SigIsolatedUserModeQueryTail, 0xCC,
+		sizeof(SigIsolatedUserModeQueryTail), *Success, SearchSize, &TailFound);
+	if (EFI_ERROR(Status))
+		return Status;
+	*Tail = (UINT8*)TailFound;
+	if (*Tail < *Success + sizeof(IsolatedUserModeStub))
 		return EFI_UNSUPPORTED;
+	return EFI_SUCCESS;
+}
 
+STATIC
+VOID
+EFIAPI
+ApplyIsolatedUserModeInformationPatch(
+	IN CONST UINT8* ImageBase,
+	IN UINT8* Success,
+	IN UINT8* Tail,
+	IN UINT8 Mode
+	)
+{
 	UINT8 Stub[sizeof(IsolatedUserModeStub)];
 	CopyMem(Stub, IsolatedUserModeStub, sizeof(Stub));
 	CONST UINT32 Value = Mode == 2 ? 0x00011033 : 0x00011037;	// audit clears HvciStrictMode
 	CopyMem(Stub + ISOLATED_USER_MODE_VALUE_OFFSET, &Value, sizeof(Value));
-	CONST INT32 JumpRel = (INT32)((UINT8*)TailFound + 12 - (Success + sizeof(Stub)));
+	CONST INT32 JumpRel = (INT32)(Tail + 12 - (Success + sizeof(Stub)));
 	CopyMem(Stub + sizeof(Stub) - sizeof(JumpRel), &JumpRel, sizeof(JumpRel));
 	CopyWpMem(Success, Stub, sizeof(Stub));
 	PRINT_KERNEL_PATCH_MSG(L"    Patched ExpQuerySystemInformation(A5) [RVA: 0x%X].\r\n",
 		(UINT32)(Success - ImageBase));
-	return EFI_SUCCESS;
 }
 
 //
@@ -532,14 +525,17 @@ DisablePatchGuard(
 				continue;
 			}
 
-			// Check if this is 'mov al, ds:[0x0FFFFF780000002D4]' ; SharedUserData->KdDebuggerEnabled
-			// The address must also obviously not be the CcInitializeBcbProfiler one we just found
+			// SharedUserData->KdDebuggerEnabled also appears elsewhere in INIT;
+			// a second occurrence inside CcInitializeBcbProfiler is not another function.
+			UINT8* CandidateFunction = NULL;
 			if ((UINT8*)Context.InstructionAddress != CcInitializeBcbProfilerPatternAddress &&
 				Context.Instruction.operand_count == 2 && Context.Instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
 				Context.Operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Context.Operands[0].reg.value == ZYDIS_REGISTER_AL &&
 				Context.Operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY && Context.Operands[1].mem.segment == ZYDIS_REGISTER_DS &&
-				Context.Operands[1].mem.disp.value == 0x0FFFFF780000002D4LL &&
-				FindFunctionStart(ImageBase, NtHeaders, (UINT8*)Context.InstructionAddress) != NULL)
+				Context.Operands[1].mem.disp.value == (ZyanI64)0xFFFFF780000002D4ULL &&
+				(CandidateFunction = FindFunctionStart(ImageBase, NtHeaders,
+					(UINT8*)Context.InstructionAddress)) != NULL &&
+				CandidateFunction != CcInitializeBcbProfiler)
 			{
 				ExpLicenseWatchInitWorkerPatternAddress = (UINT8*)Context.InstructionAddress;
 				PRINT_KERNEL_PATCH_MSG(L"    Found ExpLicenseWatchInitWorker pattern at 0x%llX.\r\n", (UINTN)ExpLicenseWatchInitWorkerPatternAddress);
@@ -738,18 +734,18 @@ DisablePatchGuard(
 	}
 
 	// We have all the addresses we need; now do the actual patching.
-	CONST UINT32 Yes = 0xC301B0;	// mov al, 1, ret
-	CONST UINT32 No = 0xC3C033;		// xor eax, eax, ret
-	CopyWpMem(KeInitAmd64SpecificState, &No, sizeof(No));
-	CopyWpMem(CcInitializeBcbProfiler, &Yes, sizeof(Yes));
+	CONST UINT8 Yes[] = { 0xB0, 0x01, 0xC3 }; // mov al, 1; ret
+	CONST UINT8 No[] = { 0x33, 0xC0, 0xC3 };  // xor eax, eax; ret
+	CopyWpMem(KeInitAmd64SpecificState, No, sizeof(No));
+	CopyWpMem(CcInitializeBcbProfiler, Yes, sizeof(Yes));
 	if (ExpLicenseWatchInitWorker != NULL)
-		CopyWpMem(ExpLicenseWatchInitWorker, &No, sizeof(No));
+		CopyWpMem(ExpLicenseWatchInitWorker, No, sizeof(No));
 	if (KiVerifyScopesExecute != NULL)
-		CopyWpMem(KiVerifyScopesExecute, &No, sizeof(No));
+		CopyWpMem(KiVerifyScopesExecute, No, sizeof(No));
 	if (KiMcaDeferredRecoveryServiceCallers[0] != NULL && KiMcaDeferredRecoveryServiceCallers[1] != NULL)
 	{
-		CopyWpMem(KiMcaDeferredRecoveryServiceCallers[0], &No, sizeof(No));
-		CopyWpMem(KiMcaDeferredRecoveryServiceCallers[1], &No, sizeof(No));
+		CopyWpMem(KiMcaDeferredRecoveryServiceCallers[0], No, sizeof(No));
+		CopyWpMem(KiMcaDeferredRecoveryServiceCallers[1], No, sizeof(No));
 	}
 	if (gPgContext != NULL)
 	{
@@ -814,8 +810,7 @@ DisableDSE(
 	IN UINT16 BuildNumber
 	)
 {
-	// VBS emulation also needs the CI query patch, so do not bail out when only that is requested.
-	if (BypassType == DSE_DISABLE_NONE && gDriverConfig.FakeVbs == 0)
+	if (BypassType == DSE_DISABLE_NONE)
 		return EFI_INVALID_PARAMETER;
 
 	CONST UINT32 PageSizeOfRawData = PageSection->SizeOfRawData;
@@ -941,10 +936,11 @@ DisableDSE(
 			// 'call qword ptr ds:[CiInitialize IAT RVA]'	// FF 15 ?? ?? ?? ??		// Windows 10.0.16299.0+
 			ZyanU64 OperandAddress = 0;
 			if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&Context.Instruction, &Context.Operands[0], Context.InstructionAddress, &OperandAddress)) &&
-				OperandAddress == (UINTN)CiInitialize &&
-				FindFunctionStart(ImageBase, NtHeaders, (UINT8*)Context.InstructionAddress) != NULL)
+				OperandAddress == (UINTN)CiInitialize && LastMovIntoEcx != NULL &&
+				FindFunctionStart(ImageBase, NtHeaders, LastMovIntoEcx) ==
+					FindFunctionStart(ImageBase, NtHeaders, (UINT8*)Context.InstructionAddress))
 			{
-				SepInitializeCodeIntegrityMovEcxAddress = LastMovIntoEcx; // The last 'mov ecx, xxx' before the call/jmp is the instruction we want
+				SepInitializeCodeIntegrityMovEcxAddress = LastMovIntoEcx;
 				PRINT_KERNEL_PATCH_MSG(L"    Found 'mov ecx, xxx' in SepInitializeCodeIntegrity [RVA: 0x%X].\r\n",
 					(UINT32)(SepInitializeCodeIntegrityMovEcxAddress - ImageBase));
 				break;
@@ -1034,7 +1030,9 @@ DisableDSE(
 			// Exclude false positives: next instruction must be jmp rel32 (Win 8), jmp rel8 (Win 8.1/10) or ret
 			CONST UINT8* Address = (UINT8*)Context.InstructionAddress;
 			CONST UINT8 JmpOpcode = BuildNumber >= 9600 ? 0xEB : 0xE9;
-			if (*(Address + Context.Instruction.length) == JmpOpcode || *(Address + Context.Instruction.length) == 0xC3)
+			if (Context.Instruction.length == 5 && Address[0] == 0xB8 &&
+				Context.Offset + Context.Instruction.length < Context.Length &&
+				(Address[5] == JmpOpcode || Address[5] == 0xC3))
 			{
 				SeValidateImageDataMovEaxAddress = (UINT8*)Address;
 				PRINT_KERNEL_PATCH_MSG(L"    Found 'mov eax, 0xC0000428' in SeValidateImageData [RVA: 0x%X].\r\n",
@@ -1055,7 +1053,8 @@ DisableDSE(
 			{
 				// Verify the next instruction is jz, and store its address instead of the cmp, as we will be patching the jz
 				CONST UINT8* Address = (UINT8*)Context.InstructionAddress;
-				if (*(Address + Context.Instruction.length) == 0x74)
+				if (Context.Offset + Context.Instruction.length < Context.Length &&
+					Address[Context.Instruction.length] == 0x74)
 				{
 					SeValidateImageDataJzAddress = (UINT8*)(Address + Context.Instruction.length);
 					PRINT_KERNEL_PATCH_MSG(L"    Found 'cmp g_CiEnabled, al' in SeValidateImageData [RVA: 0x%X].\r\n",
@@ -1093,38 +1092,177 @@ DisableDSE(
 		CopyWpMem(SeValidateImageDataMovEaxAddress + 1 /*skip existing mov*/, &Zero, sizeof(Zero));		// mov eax, 0
 	}
 
-	if (BuildNumber >= 16299 && (BypassType == DSE_DISABLE_AT_BOOT || (gDriverConfig.FakeVbs != 0 && gVbsQueryPatched)))
+	return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+FindSeCodeIntegrityQueryInformationPatch(
+	IN CONST UINT8* ImageBase,
+	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	OUT UINT8** Found
+	)
+{
+	CONST UINT8* PageStart = ImageBase + PageSection->VirtualAddress;
+	VOID* Match = NULL;
+	CONST EFI_STATUS Status = FindUniquePattern(SigSeCodeIntegrityQueryInformation, 0xCC,
+		sizeof(SigSeCodeIntegrityQueryInformation), PageStart, PageSection->SizeOfRawData,
+		&Match);
+	if (EFI_ERROR(Status))
+		return Status;
+
+	UINT8* CONST Site = (UINT8*)Match;
+	CONST UINTN Offset = (UINTN)(Site - PageStart);
+	if (sizeof(SeCodeIntegrityQueryInformationPatchTemplate) > PageSection->SizeOfRawData - Offset ||
+		FindFunctionStart(ImageBase, NtHeaders, Site) != Site ||
+		FindFunctionStart(ImageBase, NtHeaders,
+			Site + sizeof(SeCodeIntegrityQueryInformationPatchTemplate) - 1) != Site)
+		return EFI_UNSUPPORTED;
+	*Found = Site;
+	return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+EFIAPI
+ApplySeCodeIntegrityQueryInformationPatch(
+	IN CONST UINT8* ImageBase,
+	IN UINT8* Found,
+	IN UINT32 Options
+	)
+{
+	UINT8 Patch[sizeof(SeCodeIntegrityQueryInformationPatchTemplate)];
+	CopyMem(Patch, SeCodeIntegrityQueryInformationPatchTemplate, sizeof(Patch));
+	CopyMem(Patch + SECI_OPTIONS_IMMEDIATE_OFFSET, &Options, sizeof(Options));
+	CopyWpMem(Found, Patch, sizeof(Patch));
+	PRINT_KERNEL_PATCH_MSG(L"    Patched SeCodeIntegrityQueryInformation [RVA: 0x%X].\r\n",
+		(UINT32)(Found - ImageBase));
+}
+
+typedef struct _VBS_QUERY_PATCH_SITES
+{
+	UINT8* Case;
+	UINT8* Success;
+	UINT8* Tail;
+	UINT8* Hypervisor;
+	UINT8* CodeIntegrity;
+} VBS_QUERY_PATCH_SITES;
+
+STATIC
+BOOLEAN
+EFIAPI
+PatchRangesOverlap(
+	IN UINTN First,
+	IN UINTN FirstSize,
+	IN UINTN Second,
+	IN UINTN SecondSize
+	)
+{
+	return First < Second + SecondSize && Second < First + FirstSize;
+}
+
+// The 0x5B query delegates to a separate PAGE helper; its short byte signature alone
+// cannot establish that the helper belongs to ExpQuerySystemInformation.
+STATIC
+BOOLEAN
+EFIAPI
+HasDirectCallFromQuery(
+	IN CONST UINT8* ImageBase,
+	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	IN CONST UINT8* QueryFunction,
+	IN CONST UINT8* Callee
+	)
+{
+	CONST UINT8* PageStart = ImageBase + PageSection->VirtualAddress;
+	for (UINTN Offset = (UINTN)(QueryFunction - PageStart);
+		Offset + 5 <= PageSection->SizeOfRawData; ++Offset)
 	{
-		// We are on RS3 or higher. If we can find and patch SeCodeIntegrityQueryInformation, great.
-		// But DSE has been disabled at this point, so success will be returned regardless.
-		UINT8* Found = NULL;
-		CONST EFI_STATUS CiStatus = FindPattern(SigSeCodeIntegrityQueryInformation,
-												0xCC,
-												sizeof(SigSeCodeIntegrityQueryInformation),
-												(VOID*)PageStartVa, // SeCodeIntegrityQueryInformation is in PAGE, so start there
-												PageSizeOfRawData,
-												(VOID**)&Found);
-		if (EFI_ERROR(CiStatus))
-		{
-			PRINT_KERNEL_PATCH_MSG(L"\r\nFailed to find SeCodeIntegrityQueryInformation. Skipping patch.\r\n");
-		}
-		else
-		{
-			UINT8 Patch[sizeof(SeCodeIntegrityQueryInformationPatchTemplate)];
-			CopyMem(Patch, SeCodeIntegrityQueryInformationPatchTemplate, sizeof(Patch));
-
-			// Report the observed Windows 11 options, plus the HVCI bits when VBS is being faked.
-			UINT32 Options = 1;
-			if (gDriverConfig.FakeVbs != 0 && gVbsQueryPatched)
-				Options = SECI_OPTIONS_BASE |
-					(gDriverConfig.FakeVbs == 2 ? SECI_OPTIONS_HVCI_AUDIT : SECI_OPTIONS_HVCI_STRICT);
-			CopyMem(Patch + SECI_OPTIONS_IMMEDIATE_OFFSET, &Options, sizeof(Options));
-
-			CopyMem(Found, Patch, sizeof(Patch));
-			PRINT_KERNEL_PATCH_MSG(L"\r\nPatched SeCodeIntegrityQueryInformation [RVA: 0x%X].\r\n", (UINT32)(Found - ImageBase));
-		}
+		CONST UINT8* Address = PageStart + Offset;
+		if (*Address != 0xE8)
+			continue;
+		INT32 Relative;
+		CopyMem(&Relative, Address + 1, sizeof(Relative));
+		CONST INT64 TargetRva = (INT64)(Address - ImageBase) + 5 + Relative;
+		if (TargetRva == (INT64)(Callee - ImageBase) &&
+			FindFunctionStart(ImageBase, NtHeaders, Address) == QueryFunction)
+			return TRUE;
 	}
+	return FALSE;
+}
 
+STATIC
+EFI_STATUS
+EFIAPI
+ValidateVbsQueryPatchSites(
+	IN CONST UINT8* ImageBase,
+	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	IN CONST VBS_QUERY_PATCH_SITES* Sites
+	)
+{
+	CONST UINT8* PageStart = ImageBase + PageSection->VirtualAddress;
+	CONST UINT8* PageEnd = PageStart + PageSection->SizeOfRawData;
+	UINT8* QueryFunction = FindFunctionStart(ImageBase, NtHeaders, Sites->Case);
+	UINT8* HypervisorFunction = FindFunctionStart(ImageBase, NtHeaders, Sites->Hypervisor);
+	if (QueryFunction == NULL || QueryFunction < PageStart || QueryFunction >= PageEnd ||
+		HypervisorFunction == NULL || HypervisorFunction < PageStart ||
+		HypervisorFunction >= PageEnd || HypervisorFunction == QueryFunction ||
+		Sites->CodeIntegrity == QueryFunction || Sites->CodeIntegrity == HypervisorFunction ||
+		FindFunctionStart(ImageBase, NtHeaders, Sites->Success) != QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders,
+			Sites->Success + sizeof(IsolatedUserModeStub) - 1) != QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders, Sites->Tail) != QueryFunction ||
+		FindFunctionStart(ImageBase, NtHeaders,
+			Sites->Hypervisor + sizeof(HypervisorInformationVbsBytePatch) - 1) != HypervisorFunction ||
+		!HasDirectCallFromQuery(ImageBase, NtHeaders, PageSection,
+			QueryFunction, HypervisorFunction))
+		return EFI_UNSUPPORTED;
+
+	CONST UINTN Ium = (UINTN)(Sites->Success - PageStart);
+	CONST UINTN Hv = (UINTN)(Sites->Hypervisor - PageStart);
+	CONST UINTN Ci = (UINTN)(Sites->CodeIntegrity - PageStart);
+	if (PatchRangesOverlap(Ium, sizeof(IsolatedUserModeStub), Hv,
+			sizeof(HypervisorInformationVbsBytePatch)) ||
+		PatchRangesOverlap(Ium, sizeof(IsolatedUserModeStub), Ci,
+			sizeof(SeCodeIntegrityQueryInformationPatchTemplate)) ||
+		PatchRangesOverlap(Hv, sizeof(HypervisorInformationVbsBytePatch), Ci,
+			sizeof(SeCodeIntegrityQueryInformationPatchTemplate)))
+		return EFI_UNSUPPORTED;
+	return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+FakeVbsQuerySet(
+	IN CONST UINT8* ImageBase,
+	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
+	IN PEFI_IMAGE_SECTION_HEADER PageSection,
+	IN UINT8 Mode
+	)
+{
+	VBS_QUERY_PATCH_SITES Sites = { 0 };
+	EFI_STATUS Status = FindIsolatedUserModeInformationPatch(ImageBase, PageSection,
+		&Sites.Case, &Sites.Success, &Sites.Tail);
+	if (!EFI_ERROR(Status))
+		Status = FindHypervisorInformationPatch(ImageBase, PageSection, &Sites.Hypervisor);
+	if (!EFI_ERROR(Status))
+		Status = FindSeCodeIntegrityQueryInformationPatch(ImageBase, NtHeaders,
+			PageSection, &Sites.CodeIntegrity);
+	if (!EFI_ERROR(Status))
+		Status = ValidateVbsQueryPatchSites(ImageBase, NtHeaders, PageSection, &Sites);
+	if (EFI_ERROR(Status))
+		return Status;
+
+	ApplyIsolatedUserModeInformationPatch(ImageBase, Sites.Success, Sites.Tail, Mode);
+	ApplyHypervisorInformationPatch(ImageBase, Sites.Hypervisor);
+	CONST UINT32 Options = SECI_OPTIONS_BASE |
+		(Mode == 2 ? SECI_OPTIONS_HVCI_AUDIT : SECI_OPTIONS_HVCI_STRICT);
+	ApplySeCodeIntegrityQueryInformationPatch(ImageBase, Sites.CodeIntegrity, Options);
+	gVbsQueryPatched = TRUE;
 	return EFI_SUCCESS;
 }
 
@@ -1139,38 +1277,31 @@ PatchNtoskrnl(
 	)
 {
 	gVbsQueryPatched = FALSE;
+	if (ImageBase == NULL || NtHeaders == NULL)
+		return EFI_LOAD_ERROR;
 
 	PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] ntoskrnl.exe at 0x%llX, size 0x%llX\r\n", (UINTN)ImageBase, (UINTN)NtHeaders->OptionalHeader.SizeOfImage);
 
 	// Print file and version info
 	UINT16 MajorVersion = 0, MinorVersion = 0, BuildNumber = 0, Revision = 0;
 	UINT32 FileFlags = 0;
-	EFI_STATUS Status = GetPeFileVersionInfo(ImageBase, &MajorVersion, &MinorVersion, &BuildNumber, &Revision, &FileFlags);
+	EFI_STATUS Status = GetPeFileVersionInfo(ImageBase, HEADER_FIELD(NtHeaders, SizeOfImage), &MajorVersion, &MinorVersion, &BuildNumber, &Revision, &FileFlags);
 	if (EFI_ERROR(Status))
 	{
-		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] WARNING: failed to obtain ntoskrnl.exe version info. Status: %llx\r\n", Status);
+		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Cannot determine ntoskrnl.exe version (%r).\r\n", Status);
+		return Status;
 	}
-	else
+	PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Patching ntoskrnl.exe v%u.%u.%u.%u...\r\n", MajorVersion, MinorVersion, BuildNumber, Revision);
+	gKernelPatchInfo.KernelBuildNumber = BuildNumber;
+	if (BuildNumber < 6001)
 	{
-		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Patching ntoskrnl.exe v%u.%u.%u.%u...\r\n", MajorVersion, MinorVersion, BuildNumber, Revision);
-		gKernelPatchInfo.KernelBuildNumber = BuildNumber;
-
-		// Check if this is a supported kernel version. All versions after Vista SP1 should be supported.
-		// There is no "maximum allowed" version; e.g. 10.1, 11.0... are OK. Windows 10 is a whole three major versions higher than Windows 7,
-		// and the only real changes were an added spyware bundle and the removal of the classic theme. Seriously, fuck whoever did that
-		if (BuildNumber < 6001)
-		{
-			PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] ERROR: Unsupported kernel image version.\r\n");
-			return EFI_UNSUPPORTED;
-		}
-		
-		if ((FileFlags & VS_FF_DEBUG) != 0)
-		{
-			// Do not patch checked kernels. There is too much difference in PG and DSE initialization code due to missing optimizations.
-			// This is a moot point anyway because MS has stopped releasing checked OS builds or even kernels to common plebs (i.e. not Intel or Nvidia)
-			PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] ERROR: Checked kernels are not supported.\r\n");
-			return EFI_UNSUPPORTED;
-		}
+		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] ntoskrnl.exe requires Windows Vista SP1 or newer.\r\n");
+		return EFI_UNSUPPORTED;
+	}
+	if ((FileFlags & VS_FF_DEBUG) != 0)
+	{
+		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Checked kernels are not supported.\r\n");
+		return EFI_UNSUPPORTED;
 	}
 
 	// Find the INIT and PAGE sections
@@ -1192,7 +1323,11 @@ PatchNtoskrnl(
 		Section++;
 	}
 
-	ASSERT(InitSection != NULL && TextSection != NULL && PageSection != NULL);
+	if (InitSection == NULL || TextSection == NULL || PageSection == NULL)
+	{
+		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] ntoskrnl.exe is missing INIT, .text or PAGE.\r\n");
+		return EFI_NOT_FOUND;
+	}
 
 	// Patch INIT and .text sections to disable PatchGuard
 	PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Disabling PatchGuard... [INIT RVA: 0x%X - 0x%X]\r\n",
@@ -1207,47 +1342,49 @@ PatchNtoskrnl(
 
 	PRINT_KERNEL_PATCH_MSG(L"\r\n[PatchNtoskrnl] Successfully disabled PatchGuard.\r\n");
 
-	if (gDriverConfig.FakeVbs != 0)
+	if (gDriverConfig.FakeVbs != 0 && BuildNumber >= 16299)
 	{
 		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Emulating VBS/HVCI state (%s)...\r\n",
 			gDriverConfig.FakeVbs == 2 ? L"audit" : L"enforced");
-		CONST EFI_STATUS VbsStatus = FakeIsolatedUserModeInformation(ImageBase, NtHeaders, gDriverConfig.FakeVbs);
-		gVbsQueryPatched = !EFI_ERROR(VbsStatus);
+		CONST EFI_STATUS VbsStatus = FakeVbsQuerySet(ImageBase, NtHeaders, PageSection, gDriverConfig.FakeVbs);
 		if (EFI_ERROR(VbsStatus))
-			PRINT_KERNEL_PATCH_MSG(L"    WARNING: could not patch the VBS query case: %llx (%r). "
-				L"No HVCI bits will be reported.\r\n", VbsStatus, VbsStatus);
-		CONST EFI_STATUS HvStatus = FakeHypervisorInformation(ImageBase, NtHeaders);
-		if (EFI_ERROR(HvStatus))
-			PRINT_KERNEL_PATCH_MSG(L"    WARNING: could not patch the hypervisor query: %llx (%r).\r\n", HvStatus, HvStatus);
+			PRINT_KERNEL_PATCH_MSG(L"    WARNING: VBS query validation failed (%r); no VBS query patches applied.\r\n", VbsStatus);
 	}
+	else if (gDriverConfig.FakeVbs != 0)
+		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] VBS query emulation requires Windows 10 build 16299 or newer.\r\n");
 
 	if (gDriverConfig.FakeDma != 0)
 	{
 		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] Emulating Kernel DMA Protection availability...\r\n");
-		CONST EFI_STATUS DmaStatus = FakeDmaProtectionAvailable(ImageBase, NtHeaders);
+		CONST EFI_STATUS DmaStatus = FakeDmaProtectionAvailable(ImageBase, NtHeaders, PageSection);
 		if (EFI_ERROR(DmaStatus))
 			PRINT_KERNEL_PATCH_MSG(L"    WARNING: could not patch the DMA protection query: %llx (%r).\r\n", DmaStatus, DmaStatus);
 	}
 
 	if (gDriverConfig.DseBypassMethod == DSE_DISABLE_AT_BOOT ||
-		(BuildNumber < 9200 && gDriverConfig.DseBypassMethod != DSE_DISABLE_NONE) ||
-		(gDriverConfig.FakeVbs != 0 && gVbsQueryPatched))
+		(BuildNumber < 9200 && gDriverConfig.DseBypassMethod == DSE_DISABLE_SETVARIABLE_HOOK))
 	{
-		// Patch PAGE section to disable DSE at boot, or (on Windows Vista/7) to allow the SetVariable hook to be safely used more than once
 		PRINT_KERNEL_PATCH_MSG(L"[PatchNtoskrnl] %S... [PAGE RVA: 0x%X - 0x%X]\r\n",
 			gDriverConfig.DseBypassMethod == DSE_DISABLE_AT_BOOT ? L"Disabling DSE" : L"Ensuring safe DSE bypass",
 			PageSection->VirtualAddress, PageSection->VirtualAddress + PageSection->SizeOfRawData);
-		Status = DisableDSE(ImageBase,
-							NtHeaders,
-							PageSection,
-							gDriverConfig.DseBypassMethod,
-							BuildNumber);
+		Status = DisableDSE(ImageBase, NtHeaders, PageSection,
+			gDriverConfig.DseBypassMethod, BuildNumber);
 		if (EFI_ERROR(Status))
 			return Status;
-
 		if (gDriverConfig.DseBypassMethod == DSE_DISABLE_AT_BOOT)
 			PRINT_KERNEL_PATCH_MSG(L"\r\n[PatchNtoskrnl] Successfully disabled DSE.\r\n");
 	}
 
-	return Status;
+	if (BuildNumber >= 16299 && gDriverConfig.DseBypassMethod == DSE_DISABLE_AT_BOOT && !gVbsQueryPatched)
+	{
+		UINT8* CiQuery = NULL;
+		CONST EFI_STATUS CiStatus = FindSeCodeIntegrityQueryInformationPatch(ImageBase,
+			NtHeaders, PageSection, &CiQuery);
+		if (EFI_ERROR(CiStatus))
+			PRINT_KERNEL_PATCH_MSG(L"    WARNING: could not patch the CI query (%r).\r\n", CiStatus);
+		else
+			ApplySeCodeIntegrityQueryInformationPatch(ImageBase, CiQuery, 1);
+	}
+
+	return EFI_SUCCESS;
 }

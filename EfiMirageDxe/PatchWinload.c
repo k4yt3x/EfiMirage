@@ -72,7 +72,10 @@ GetBootLoadedModule(
 	{
 		// This is fairly heavy abuse of CR(), but legal C because (only) the first field of a struct is guaranteed to be at offset 0 (C99 6.7.2.1, point 13)
 		CONST PBLDR_DATA_TABLE_ENTRY Entry = (PBLDR_DATA_TABLE_ENTRY)BASE_CR(ListEntry, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-		if (Entry != NULL && StrniCmp(Entry->KldrEntry.BaseDllName.Buffer, ModuleName, (Entry->KldrEntry.BaseDllName.Length / sizeof(CHAR16))) == 0)
+		if (Entry->KldrEntry.BaseDllName.Buffer != NULL &&
+			Entry->KldrEntry.BaseDllName.Length == StrLen(ModuleName) * sizeof(CHAR16) &&
+			StrniCmp(Entry->KldrEntry.BaseDllName.Buffer, ModuleName,
+				Entry->KldrEntry.BaseDllName.Length / sizeof(CHAR16)) == 0)
 			return &Entry->KldrEntry;
 	}
 	return NULL;
@@ -89,23 +92,23 @@ DisableVbs(
 	)
 {
 	CONST BOOLEAN Disabled = TRUE;
-	UINT32 Attributes;
+	UINT32 Attributes = 0;
 	UINTN Size = 0;
 
-	// Clear VbsPolicyDisabled variable if needed
 	EFI_STATUS Status = gRT->GetVariable((CHAR16*)VbsPolicyDisabledVariableName,
 										(EFI_GUID*)&MicrosoftVendorGuid,
 										&Attributes,
 										&Size,
 										NULL);
+	if (EFI_ERROR(Status) && Status != EFI_NOT_FOUND && Status != EFI_BUFFER_TOO_SMALL)
+		return Status;
 	if (Status != EFI_NOT_FOUND &&
 		(Attributes != (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS) || Size != sizeof(Disabled)))
 	{
-		gRT->SetVariable((CHAR16*)VbsPolicyDisabledVariableName,
-						(EFI_GUID*)&MicrosoftVendorGuid,
-						0,
-						0,
-						NULL);
+		Status = gRT->SetVariable((CHAR16*)VbsPolicyDisabledVariableName,
+						(EFI_GUID*)&MicrosoftVendorGuid, 0, 0, NULL);
+		if (EFI_ERROR(Status) && Status != EFI_NOT_FOUND)
+			return Status;
 	}
 
 	// Write the new value
@@ -151,10 +154,10 @@ HookedOslFwpKernelSetupPhase1(
 	CONST PEFI_IMAGE_NT_HEADERS NtHeaders = KernelBase != NULL && KernelSize > 0
 		? RtlpImageNtHeaderEx(KernelBase, (UINTN)KernelSize)
 		: NULL;
-	if (KernelBase == NULL || KernelSize == 0)
+	if (KernelBase == NULL || KernelSize == 0 || NtHeaders == NULL)
 	{
 		gKernelPatchInfo.Status = EFI_NOT_FOUND;
-		PRINT_KERNEL_PATCH_MSG(L"[HookedOslFwpKernelSetupPhase1] Kernel image at 0x%p with size 0x%lx is invalid!\r\n", KernelBase, KernelSize);
+		PRINT_KERNEL_PATCH_MSG(L"[HookedOslFwpKernelSetupPhase1] Kernel image at 0x%p with size 0x%x is invalid!\r\n", KernelBase, KernelSize);
 		goto CallOriginal;
 	}
 
@@ -249,6 +252,8 @@ PatchImgpValidateImageHash(
 	// Find select occurrences of 'return STATUS_IMAGE_CHECKSUM_MISMATCH' and avoid them.
 	Context.Length = CodeSizeOfRawData;
 	Context.Offset = 0;
+	UINT8* PreviousBranch = NULL;
+	UINT8 PreviousBranchLength = 0;
 
 	// Start decode loop
 	while ((Context.InstructionAddress = (ZyanU64)(CodeStartVa + Context.Offset),
@@ -260,6 +265,7 @@ PatchImgpValidateImageHash(
 	{
 		if (!ZYAN_SUCCESS(Status))
 		{
+			PreviousBranch = NULL;
 			Context.Offset++;
 			continue;
 		}
@@ -274,28 +280,50 @@ PatchImgpValidateImageHash(
 			Context.Operands[1].imm.value.s == (ZyanI64)((ZyanI32)0xC0000221) &&
 			FindFunctionStart(ImageBase, NtHeaders, (UINT8*)Context.InstructionAddress) != NULL)
 		{
-			UINT8* CheckJccAddress = (UINT8*)(Context.InstructionAddress - 2);
-			if ((*CheckJccAddress & 0x70) == 0x70) // Jcc rel8?
+			if (PreviousBranch != NULL &&
+				PreviousBranch + PreviousBranchLength == (UINT8*)Context.InstructionAddress)
 			{
-				SetWpMem(CheckJccAddress, 1, 0xEB); // Change to jmp rel8
-			}
-			else
-			{
-				CheckJccAddress = (UINT8*)(Context.InstructionAddress - 6);
-				if (CheckJccAddress[0] == 0x0F && (CheckJccAddress[1] & 0x80) == 0x80) // Jcc rel32?
+				INTN Displacement = 0;
+				if (PreviousBranchLength == 2)
+					Displacement = (INT8)PreviousBranch[1];
+				else
 				{
-					CONST UINT16 NopPlusJmpOpcode = 0xE990;
-					CopyWpMem(CheckJccAddress, &NopPlusJmpOpcode, sizeof(NopPlusJmpOpcode)); // Change to nop, jmp rel32
+					INT32 Relative;
+					CopyMem(&Relative, PreviousBranch + 2, sizeof(Relative));
+					Displacement = Relative;
+				}
+				CONST UINTN Target = (UINTN)PreviousBranch + PreviousBranchLength + Displacement;
+				if (Target >= Context.InstructionAddress + Context.Instruction.length &&
+					Target <= (UINTN)CodeStartVa + CodeSizeOfRawData)
+				{
+					if (PreviousBranchLength == 2)
+						SetWpMem(PreviousBranch, 1, 0xEB);
+					else
+					{
+						CONST UINT16 NopPlusJmpOpcode = 0xE990;
+						CopyWpMem(PreviousBranch, &NopPlusJmpOpcode, sizeof(NopPlusJmpOpcode));
+					}
 				}
 			}
 		}
 
+		PreviousBranch = NULL;
+		if (Context.Instruction.meta.category == ZYDIS_CATEGORY_COND_BR)
+		{
+			CONST UINT8* Bytes = (UINT8*)Context.InstructionAddress;
+			if ((Context.Instruction.length == 2 && (Bytes[0] & 0xF0) == 0x70) ||
+				(Context.Instruction.length == 6 && Bytes[0] == 0x0F && (Bytes[1] & 0xF0) == 0x80))
+			{
+				PreviousBranch = (UINT8*)Context.InstructionAddress;
+				PreviousBranchLength = Context.Instruction.length;
+			}
+		}
 		Context.Offset += Context.Instruction.length;
 	}
 
 	// Apply the patch
-	CONST UINT32 Ok = 0xC3C033; // xor eax, eax, ret
-	CopyWpMem(ImgpValidateImageHash, &Ok, sizeof(Ok));
+	CONST UINT8 Ok[] = { 0x33, 0xC0, 0xC3 }; // xor eax, eax; ret
+	CopyWpMem(ImgpValidateImageHash, Ok, sizeof(Ok));
 
 	// Print info
 	Print(L"    Patched %S!ImgpValidateImageHash [RVA: 0x%X].\r\n",
@@ -325,19 +353,19 @@ PatchImgpFilterValidationFailure(
 	PEFI_IMAGE_SECTION_HEADER Section = IMAGE_FIRST_SECTION(NtHeaders);
 	for (UINT16 i = 0; i < NtHeaders->FileHeader.NumberOfSections; ++i)
 	{
-		if (CompareMem(Section->Name, ".text", sizeof(".text") - 1) == 0)
+		if (CompareMem(Section->Name, ".text", sizeof(".text")) == 0)
 			CodeSection = Section;
 		if (((FileType == BootmgfwEfi || FileType == BootmgrEfi) &&
-			CompareMem(Section->Name, ".text", sizeof(".text") - 1) == 0) // [bootmgfw|bootmgr].efi (usually) has no .rdata section, and starting at .text is always fine
+			CompareMem(Section->Name, ".text", sizeof(".text")) == 0) // [bootmgfw|bootmgr].efi (usually) has no .rdata section, and starting at .text is always fine
 			||
 			((FileType == WinloadExe || FileType == WinloadEfi) &&
-			CompareMem(Section->Name, ".rdata", sizeof(".rdata") - 1) == 0)) // For winload.[exe|efi] the string is in .rdata
+			CompareMem(Section->Name, ".rdata", sizeof(".rdata")) == 0)) // For winload.[exe|efi] the string is in .rdata
 			PatternSection = Section;
 		Section++;
 	}
 
-	ASSERT(PatternSection != NULL);
-	ASSERT(CodeSection != NULL);
+	if (PatternSection == NULL || CodeSection == NULL)
+		return EFI_NOT_FOUND;
 
 	CONST UINT32 PatternStartRva = PatternSection->VirtualAddress;
 	CONST UINT32 PatternSizeOfRawData = PatternSection->SizeOfRawData;
@@ -433,8 +461,8 @@ PatchImgpFilterValidationFailure(
 	}
 
 	// Apply the patch
-	CONST UINT32 Ok = 0xC3C033; // xor eax, eax, ret
-	CopyWpMem(ImgpFilterValidationFailure, &Ok, sizeof(Ok));
+	CONST UINT8 Ok[] = { 0x33, 0xC0, 0xC3 }; // xor eax, eax; ret
+	CopyWpMem(ImgpFilterValidationFailure, Ok, sizeof(Ok));
 
 	// Print info
 	Print(L"    Patched %S!ImgpFilterValidationFailure [RVA: 0x%X].\r\n\r\n",
@@ -698,24 +726,19 @@ PatchWinload(
 
 	// Print file and version info
 	UINT16 MajorVersion = 0, MinorVersion = 0, BuildNumber = 0, Revision = 0;
-	EFI_STATUS Status = GetPeFileVersionInfo(ImageBase, &MajorVersion, &MinorVersion, &BuildNumber, &Revision, NULL);
+	EFI_STATUS Status = GetPeFileVersionInfo(ImageBase, HEADER_FIELD(NtHeaders, SizeOfImage), &MajorVersion, &MinorVersion, &BuildNumber, &Revision, NULL);
 	if (EFI_ERROR(Status))
-		Print(L"\r\nPatchWinload: WARNING: failed to obtain winload.efi version info. Status: %llx\r\n", Status);
-	else
 	{
-		Print(L"\r\nPatching winload.efi v%u.%u.%u.%u...\r\n", MajorVersion, MinorVersion, BuildNumber, Revision);
-
-		// Some... adjustments... need to be made later on in the case of pre-Windows 7 loader blocks, so store the build number
-		gKernelPatchInfo.WinloadBuildNumber = BuildNumber;
-
-		// Check if this is a supported winload version. All patches should work on all versions since Vista SP1,
-		// except for the ImgpFilterValidationFailure patch because this function only exists on Windows 7 and higher.
-		if (BuildNumber < 6001)
-		{
-			Print(L"\r\nPatchWinload: ERROR: Unsupported winload.efi image version.\r\n");
-			Status = EFI_UNSUPPORTED;
-			goto Exit;
-		}
+		Print(L"\r\nPatchWinload: cannot determine winload.efi version (%r).\r\n", Status);
+		goto Exit;
+	}
+	Print(L"\r\nPatching winload.efi v%u.%u.%u.%u...\r\n", MajorVersion, MinorVersion, BuildNumber, Revision);
+	gKernelPatchInfo.WinloadBuildNumber = BuildNumber;
+	if (BuildNumber < 6001)
+	{
+		Print(L"\r\nPatchWinload: winload.efi requires Windows Vista SP1 or newer.\r\n");
+		Status = EFI_UNSUPPORTED;
+		goto Exit;
 	}
 
 	// Find the .text and .rdata sections
@@ -735,8 +758,12 @@ PatchWinload(
 		Section++;
 	}
 
-	ASSERT(CodeSection != NULL);
-	ASSERT(PatternSection != NULL);
+	if (CodeSection == NULL || PatternSection == NULL)
+	{
+		Print(L"PatchWinload: winload.efi has no .text or .rdata section.\r\n");
+		Status = EFI_NOT_FOUND;
+		goto Exit;
+	}
 
 	if (BuildNumber >= 10240)
 	{
@@ -757,20 +784,6 @@ PatchWinload(
 				Print(L"\r\nWARNING: winload!BlStatusPrint not found. No boot debugger output will be available.\r\n");
 			}
 		}
-
-		// Disable VBS for the duration of this boot
-		Status = DisableVbs();
-		if (EFI_ERROR(Status))
-			Print(L"\r\nWARNING: failed to set EFI runtime variable \"%ls\" in order to disable VBS.\r\n", VbsPolicyDisabledVariableName);
-		else if (gDriverConfig.FakeVbs != 0)
-		{
-			// This is the last firmware context that can safely publish a volatile state
-			// variable before the kernel patch runs in winload's protected context.
-			CONST EFI_STATUS StateStatus = SetVbsPolicyConfirmed(TRUE);
-			if (EFI_ERROR(StateStatus))
-				Print(L"WARNING: failed to record VBS emulation state: %llx (%r)\r\n",
-					StateStatus, StateStatus);
-		}
 	}
 
 	// Find winload!OslFwpKernelSetupPhase1
@@ -784,6 +797,22 @@ PatchWinload(
 	{
 		Print(L"\r\nPatchWinload: failed to find OslFwpKernelSetupPhase1. Status: %llx\r\n", Status);
 		goto Exit;
+	}
+
+	if (BuildNumber >= 10240)
+	{
+		CONST EFI_STATUS VbsStatus = DisableVbs();
+		if (EFI_ERROR(VbsStatus))
+			Print(L"\r\nWARNING: failed to set EFI variable %s to disable VBS (%r).\r\n",
+				VbsPolicyDisabledVariableName, VbsStatus);
+		else if (gDriverConfig.FakeVbs != 0)
+		{
+			// The kernel patch runs in winload's protected context, which cannot set EFI variables.
+			CONST EFI_STATUS StateStatus = SetVbsPolicyConfirmed(TRUE);
+			if (EFI_ERROR(StateStatus))
+				Print(L"WARNING: failed to record VBS emulation state: %llx (%r)\r\n",
+					StateStatus, StateStatus);
+		}
 	}
 
 	CONST UINTN HookedOslFwpKernelSetupPhase1Address = (UINTN)&HookedOslFwpKernelSetupPhase1;

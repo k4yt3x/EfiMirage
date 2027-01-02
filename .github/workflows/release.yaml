@@ -51,6 +51,10 @@ jobs:
             printf 'GIT_CONFIG_VALUE_0=%s\n' "$GITHUB_WORKSPACE"
           } >> "$GITHUB_ENV"
 
+      - name: Match release tag to product metadata
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/release-notes.py --verify-metadata -- "$GITHUB_REF_NAME" > /dev/null
+
       - name: Bootstrap pinned dependencies
         run: just bootstrap
 
@@ -91,7 +95,7 @@ jobs:
           persist-credentials: false
 
       - name: Extract changelog notes for this tag
-        run: python3 scripts/release-notes.py -- "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
+        run: python3 scripts/release-notes.py --verify-metadata -- "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
 
       - name: Download verified deployment bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

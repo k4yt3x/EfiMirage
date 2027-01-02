@@ -53,7 +53,9 @@ def changed(image, offset, format_, value):
 
 class ArtifactTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="artifacts-test-")
+        scratch = SCRIPT.parents[1] / ".local"
+        scratch.mkdir(exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix="artifacts-test-", dir=scratch)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.log = io.StringIO()

@@ -1,9 +1,9 @@
 # Smoke test for a cross-compiled EfiDSEFix.exe on the Windows host.
 #
 # Verifies that the MinGW link produced a binary that actually loads and runs,
-# and that command dispatch and NTSTATUS propagation work. It probes -c first: with
-# no EfiMirage loaded every backdoor command must fail with STATUS_INVALID_PARAMETER
-# (0xC000000D), and with a working driver they must succeed.
+# and that command dispatch and NTSTATUS propagation work. It probes -c first:
+# without a working driver, backdoor commands must fail; with a working driver,
+# they must succeed. The original CI value is restored in a finally block.
 #
 # ONLY VALID FOR THE CONSOLE BUILD (EfiDSEFix.exe). The native-subsystem build
 # (EfiDSEFix-native.exe, SUBSYSTEM_NATIVE / 0x1) is rejected by the Win32
@@ -47,13 +47,17 @@ if ($subsystem -ne 0x03) {
     exit 1
 }
 
-# No-argument and help invocations succeed. Argument parsing and the
-# backdoor-dependent commands fail with STATUS_INVALID_PARAMETER.
+# Exact command dispatch is checked before privileges; invalid syntax always fails.
 $expected = [ordered]@{
     ''   = 0x00000000
     '-h' = 0x00000000
     '-i' = 0x00000000
     '-z' = 0xC000000D
+    '-vfoo' = 0xC000000D
+    '-hfoo' = 0xC000000D
+    '-c 1' = 0xC000000D
+    '-e 123xyz' = 0xC000000D
+    '-e 100000000' = 0xC000000D
     '-c' = 0xC000000D
     '-r' = 0xC000000D
     '-d' = 0xC000000D
@@ -77,7 +81,7 @@ Write-Host ("driver loaded: {0}" -f $driverLoaded)
 if ($driverLoaded) {
     $expected['-c'] = 0x00000000
     $expected['-r'] = 0x00000000
-    $expected['-d'] = 0x00000000
+    $expected.Remove('-d')
 }
 
 $failed = 0
@@ -107,9 +111,44 @@ foreach ($a in $expected.Keys) {
     $got32 = $got -band 0xFFFFFFFF
     # -s is a report, not an action: STATUS_UNSUCCESSFUL means "not consistently enabled",
     # which is a legitimate result on firmware without Secure Boot rather than a failure.
-    $ok = ($got32 -eq $want) -or ($a -eq '-s' -and $got32 -in 0, 0xC0000001)
+    $ok = ($got32 -eq $want) -or ($a -eq '-s' -and $got32 -in 0, 0xC0000001) -or
+        (-not $driverLoaded -and $a -in @('-c', '-r', '-d') -and
+            $got32 -in @(0xC000000D, 0xC00000BB, 0xC000000E))
     if (-not $ok) { $failed++ }
     '{0,-5} want 0x{1:X8} got 0x{2:X8}  {3}' -f "[$a]", $want, $got32, $(if ($ok) {'ok'} else {'MISMATCH'})
+}
+
+if ($driverLoaded) {
+    $readOutput = & $Path -r 2>&1
+    $readStatus = $LASTEXITCODE -band 0xFFFFFFFF
+    $match = [regex]::Match(($readOutput -join "`n"), 'value: 0x([0-9a-fA-F]+)')
+    if ($readStatus -ne 0 -or -not $match.Success) {
+        Write-Host 'Cannot capture the original CI value; refusing to change DSE.'
+        $failed++
+    } else {
+        $original = $match.Groups[1].Value
+        try {
+            $disabled = Start-Process -FilePath $Path -ArgumentList '-d' -Wait -PassThru -NoNewWindow -ErrorAction Stop
+            if (($disabled.ExitCode -band 0xFFFFFFFF) -ne 0) {
+                Write-Host ('[-d] failed: 0x{0:X8}' -f ($disabled.ExitCode -band 0xFFFFFFFF))
+                $failed++
+            }
+        } catch {
+            Write-Host ("[-d] launch failed: {0}" -f $_.Exception.Message)
+            $failed++
+        } finally {
+            try {
+                $restore = Start-Process -FilePath $Path -ArgumentList "-e $original" -Wait -PassThru -NoNewWindow -ErrorAction Stop
+                if (($restore.ExitCode -band 0xFFFFFFFF) -ne 0) {
+                    Write-Host ('[-e] CI restoration failed: 0x{0:X8}' -f ($restore.ExitCode -band 0xFFFFFFFF))
+                    $failed++
+                }
+            } catch {
+                Write-Host ("[-e] CI restoration could not start: {0}" -f $_.Exception.Message)
+                $failed++
+            }
+        }
+    }
 }
 
 Write-Host ''

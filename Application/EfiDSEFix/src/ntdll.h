@@ -4018,7 +4018,7 @@ static_assert(FIELD_OFFSET(KUSER_SHARED_DATA, XState) == 0x3d8, "Offset check");
 
 #if !defined(_KERNEL_MODE) && !defined(KERNELMODE)
 	#define USER_SHARED_DATA			0x7FFE0000
-	#define SharedUserData				((KUSER_SHARED_DATA * const)USER_SHARED_DATA)
+	#define SharedUserData				((KUSER_SHARED_DATA *)USER_SHARED_DATA)
 #else
 	#if defined(_M_IX86)
 		#define KI_USER_SHARED_DATA		0xFFDF0000

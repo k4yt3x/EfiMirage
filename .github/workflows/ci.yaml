@@ -31,7 +31,7 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     container: archlinux:base-devel
 
     steps:
@@ -39,7 +39,7 @@ jobs:
       - name: Install build tools
         run: |
           pacman -Syu --noconfirm --needed \
-            ca-certificates git just nasm python python-pip mingw-w64-gcc util-linux
+            ca-certificates git just nasm python python-pip mingw-w64-gcc util-linux qemu-system-x86 edk2-ovmf
 
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -64,6 +64,19 @@ jobs:
       # Build includes the native loader/driver tests and validates the deployment bundle.
       - name: Test and build
         run: just build release
+
+      - name: Build additional firmware and Windows profiles
+        run: |
+          just efi debug
+          just windows debug
+          just efi noopt
+          just windows noopt
+
+      - name: Test firmware in OVMF for every profile
+        run: |
+          just test-emulation release
+          just test-emulation debug
+          just test-emulation noopt
 
       - name: Verify bundle
         run: just verify release

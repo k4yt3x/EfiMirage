@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [2.2.3] - 2027-01-02
+
+### Fixed
+
+- Windows boot apps that return to the menu no longer prevent patching a later boot attempt.
+- A returned Windows loader no longer leaves trusted fake-VBS state for the next boot.
+- VBS-only setups keep the policy variable unreadable at runtime with Secure Boot emulation off.
+- VBS and DMA query patches verify unique matches and function context before writing.
+- A failed VBS query-site check no longer applies a partial set of emulation patches.
+- The patched code-integrity query honors Windows' buffer and optional return-length rules.
+- Out-of-range PE exports, resources, and unwind data are rejected before patching.
+- Missing Windows image versions or sections skip unsafe patches instead of crashing boot.
+- The loader finds its driver on its own volume before searching other volumes.
+- The loader rejects directories, oversized files, and malformed UTF-16 configuration.
+- The loader disarms its watchdog and clears BootCurrent after a boot attempt returns.
+- `EfiDSEFix` rejects extra or malformed command arguments before requesting privileges.
+- `EfiDSEFix -e <hex>` uses exactly the CI value supplied, including HVCI bits.
+- `EfiDSEFix -a` creates missing DeviceGuard keys and volatile HVCI state.
+- `EfiDSEFix -i` reports DMA state without failing on unsupported queries.
+- `EfiDSEFix -i` reports a failed supported query instead of hiding its error.
+- Noopt loader builds no longer crash from mismatched boot-manager calling conventions.
+- CI boots release, debug, and noopt firmware tests under OVMF.
+- Release tags with mismatched embedded versions fail before a draft release is created.
+
 ## [2.2.2] - 2026-12-29
 
 ### Fixed

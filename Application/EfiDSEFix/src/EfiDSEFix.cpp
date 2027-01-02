@@ -23,18 +23,35 @@ FindKernelModule(
 	if ((Status = NtQuerySystemInformation(SystemModuleInformation, nullptr, 0, &Size)) != STATUS_INFO_LENGTH_MISMATCH)
 		return Status;
 	
-	const PRTL_PROCESS_MODULES Modules = static_cast<PRTL_PROCESS_MODULES>(RtlAllocateHeap(RtlProcessHeap(), HEAP_ZERO_MEMORY, 2 * static_cast<SIZE_T>(Size)));
+	if (Size < offsetof(RTL_PROCESS_MODULES, Modules) || Size > ULONG_MAX / 2)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	const ULONG Capacity = 2 * Size;
+	const PRTL_PROCESS_MODULES Modules = static_cast<PRTL_PROCESS_MODULES>(RtlAllocateHeap(RtlProcessHeap(), HEAP_ZERO_MEMORY, Capacity));
+	if (Modules == nullptr)
+		return STATUS_NO_MEMORY;
+	ULONG ReturnedSize = 0;
 	Status = NtQuerySystemInformation(SystemModuleInformation,
 										Modules,
-										2 * Size,
-										nullptr);
+										Capacity,
+										&ReturnedSize);
 	if (!NT_SUCCESS(Status))
 		goto Exit;
 
+	if (ReturnedSize < offsetof(RTL_PROCESS_MODULES, Modules) || ReturnedSize > Capacity ||
+		Modules->NumberOfModules >
+			(ReturnedSize - offsetof(RTL_PROCESS_MODULES, Modules)) / sizeof(Modules->Modules[0]))
+	{
+		Status = STATUS_INFO_LENGTH_MISMATCH;
+		goto Exit;
+	}
+	Status = STATUS_NOT_FOUND;
 	for (ULONG i = 0; i < Modules->NumberOfModules; ++i)
 	{
 		const PRTL_PROCESS_MODULE_INFORMATION Module = &Modules->Modules[i];
-		if (_stricmp(ModuleName, reinterpret_cast<PCHAR>(Module->FullPathName) + Module->OffsetToFileName) == 0)
+		if (Module->OffsetToFileName < sizeof(Module->FullPathName) &&
+			memchr(Module->FullPathName + Module->OffsetToFileName, 0,
+				sizeof(Module->FullPathName) - Module->OffsetToFileName) != nullptr &&
+			_stricmp(ModuleName, reinterpret_cast<PCHAR>(Module->FullPathName) + Module->OffsetToFileName) == 0)
 		{
 			*ModuleBase = reinterpret_cast<ULONG_PTR>(Module->ImageBase);
 			Status = Module->ImageBase == nullptr ? STATUS_NOT_FOUND : STATUS_SUCCESS;
@@ -49,7 +66,7 @@ Exit:
 
 // For Windows Vista/7. Credits: DSEFix by hfiref0x
 static
-LONG
+BOOLEAN
 FindCiEnabled(
 	_In_ PVOID MappedBase,
 	_In_ SIZE_T SizeOfImage,
@@ -59,142 +76,130 @@ FindCiEnabled(
 {
 	*gCiEnabledAddress = 0;
 
-	LONG Relative = 0;
-	for (SIZE_T i = 0; i < SizeOfImage - sizeof(ULONG); ++i)
+	for (SIZE_T i = 0; SizeOfImage >= 8 && i <= SizeOfImage - 8; ++i)
 	{
 		if (*reinterpret_cast<PULONG>(static_cast<PUCHAR>(MappedBase) + i) == 0x1d8806eb)
 		{
-			Relative = *reinterpret_cast<PLONG>(static_cast<PUCHAR>(MappedBase) + i + 4);
-			*gCiEnabledAddress = KernelBase + i + 8 + Relative;
-			break;
+			LONG Relative = 0;
+			RtlCopyMemory(&Relative, static_cast<PUCHAR>(MappedBase) + i + 4, sizeof(Relative));
+			const LONGLONG Offset = static_cast<LONGLONG>(i) + 8 + Relative;
+			if (Offset < 0 || static_cast<ULONGLONG>(Offset) >= SizeOfImage ||
+				KernelBase > static_cast<ULONG_PTR>(~static_cast<ULONG_PTR>(0)) - Offset)
+				return FALSE;
+			*gCiEnabledAddress = KernelBase + Offset;
+			return TRUE;
 		}
 	}
-	return Relative;
+	return FALSE;
 }
 
-// For Windows 8 and worse. Credits: DSEFix by hfiref0x
-// TODO: consider switching to Zydis for this? At this point, this code is both verbose and brittle.
-// https://github.com/hfiref0x/KDU has a more robust scan using HDE, but it still fundamentally suffers from the same issues.
+// For Windows 8 and newer. Credits: DSEFix by hfiref0x.
 static
-LONG
-FindCiOptions(
-	_In_ PVOID MappedBase,
-	_In_ ULONG_PTR CiDllBase,
-	_Out_ PULONG_PTR gCiOptionsAddress
-	)
+BOOLEAN
+ResolveRelativeTarget(
+    _In_ SIZE_T InstructionOffset,
+    _In_ SIZE_T InstructionLength,
+    _In_ LONG Displacement,
+    _In_ SIZE_T ImageSize,
+    _Out_ PSIZE_T TargetOffset
+    )
 {
-	*gCiOptionsAddress = 0;
+    const LONGLONG Target = static_cast<LONGLONG>(InstructionOffset) +
+        static_cast<LONGLONG>(InstructionLength) + Displacement;
+    if (Target < 0 || static_cast<ULONGLONG>(Target) >= ImageSize)
+        return FALSE;
+    *TargetOffset = static_cast<SIZE_T>(Target);
+    return TRUE;
+}
 
-	ULONG i;
-	LONG Relative = 0;
-	hde64s hs;
+static
+BOOLEAN
+FindCiOptions(
+    _In_ PVOID MappedBase,
+    _In_ SIZE_T ViewSize,
+    _In_ ULONG_PTR CiDllBase,
+    _Out_ PULONG_PTR gCiOptionsAddress
+    )
+{
+    *gCiOptionsAddress = 0;
+    const PIMAGE_NT_HEADERS NtHeaders = GetValidatedNtHeaders(MappedBase, ViewSize);
+    if (NtHeaders == nullptr)
+        return 0;
+    const PUCHAR Base = static_cast<PUCHAR>(MappedBase);
+    const SIZE_T ImageSize = NtHeaders->OptionalHeader.SizeOfImage;
+    const PUCHAR CiInitialize = static_cast<PUCHAR>(GetProcedureAddress(
+        reinterpret_cast<ULONG_PTR>(MappedBase), ViewSize, "CiInitialize"));
+    if (CiInitialize == nullptr)
+        return 0;
 
-	const PIMAGE_NT_HEADERS NtHeaders = RtlImageNtHeader(MappedBase);
-	if (NtHeaders == nullptr)
-		return 0;
+    const SIZE_T InitOffset = CiInitialize - Base;
+    SIZE_T CipOffset = 0;
+    BOOLEAN Found = FALSE;
+    ULONG CallCount = 0;
+    for (SIZE_T i = 0; i < 256 && i <= ImageSize - InitOffset &&
+        ImageSize - InitOffset - i >= 15; )
+    {
+        hde64s hs = {};
+        hde64_disasm(CiInitialize + i, &hs);
+        if ((hs.flags & F_ERROR) != 0 || hs.len == 0 || hs.len > ImageSize - InitOffset - i)
+            break;
+        const BOOLEAN IsModern = NtCurrentPeb()->OSBuildNumber >= 16299;
+        const BOOLEAN Candidate = hs.len == 5 && CiInitialize[i] == (IsModern ? 0xE8 : 0xE9);
+        if (Candidate && (!IsModern || ++CallCount > 1))
+        {
+            LONG Relative = 0;
+            RtlCopyMemory(&Relative, CiInitialize + i + 1, sizeof(Relative));
+            SIZE_T Target = 0;
+            if (ResolveRelativeTarget(InitOffset + i, hs.len, Relative, ImageSize, &Target) &&
+                AddressIsInSection(Base, Base + Target, NtHeaders, "PAGE"))
+            {
+                CipOffset = Target;
+                Found = TRUE;
+                break;
+            }
+        }
+        i += hs.len;
+    }
+    if (!Found)
+        return 0;
 
-	const PUCHAR CiInitialize = static_cast<PUCHAR>(GetProcedureAddress(reinterpret_cast<ULONG_PTR>(MappedBase), "CiInitialize"));
-	if (CiInitialize == nullptr)
-		return 0;
+    Found = FALSE;
+    SIZE_T DataOffset = 0;
+    for (SIZE_T i = 0; i < 256 && i <= ImageSize - CipOffset &&
+        ImageSize - CipOffset - i >= 15; )
+    {
+        hde64s hs = {};
+        hde64_disasm(Base + CipOffset + i, &hs);
+        if ((hs.flags & F_ERROR) != 0 || hs.len == 0 || hs.len > ImageSize - CipOffset - i)
+            break;
 
-	if (NtCurrentPeb()->OSBuildNumber >= 16299)
-	{
-		i = 0;
-		ULONG j = 0;
-		do
-		{
-			hde64_disasm(CiInitialize + i, &hs);
-			if (hs.flags & F_ERROR)
-				break;
-
-			// call CipInitialize
-			const BOOLEAN IsCall = hs.len == 5 && CiInitialize[i] == 0xE8;
-			if (IsCall)
-				j++;
-
-			if (IsCall && j > 1)
-			{
-				Relative = *reinterpret_cast<PLONG>(CiInitialize + i + 1);
-
-				// Check the call target to skip calls to __security_init_cookie, wil_InitializeFeatureStaging, and other stuff in INIT. CipInitialize is in PAGE.
-				const PUCHAR CallTarget = CiInitialize + i + hs.len + Relative;
-				if (AddressIsInSection(static_cast<PUCHAR>(MappedBase), CallTarget, NtHeaders, "PAGE"))
-				{
-					break;
-				}
-				Relative = 0;
-			}
-
-			i += hs.len;
-
-		} while (i < 256);
-	}
-	else
-	{
-		i = 0;
-		do
-		{
-			hde64_disasm(CiInitialize + i, &hs);
-			if (hs.flags & F_ERROR)
-				break;
-
-			// jmp CipInitialize
-			if (hs.len == 5 && CiInitialize[i] == 0xE9)
-			{
-				Relative = *reinterpret_cast<PLONG>(CiInitialize + i + 1);
-				break;
-			}
-
-			i += hs.len;
-
-		} while (i < 256);
-	}
-
-	if (Relative == 0)
-		return 0;
-
-	const PUCHAR CipInitialize = CiInitialize + i + hs.len + Relative;
-	if (!AddressIsInSection(static_cast<PUCHAR>(MappedBase), CipInitialize, NtHeaders, "PAGE"))
-		return 0;
-
-	i = 0;
-	do
-	{
-		hde64_disasm(CipInitialize + i, &hs);
-		if (hs.flags & F_ERROR)
-			break;
-
-		UCHAR PrefixSkip = ((hs.flags & F_PREFIX_ANY) != 0) ? 1 : 0; // Expected to only ever be F_PREFIX_REX
-		UCHAR ExpectedLength = 6 + PrefixSkip;
-
-		if (hs.len == ExpectedLength &&
-			CipInitialize[i + PrefixSkip] == 0x89) // mov g_CiOptions, r32
-		{
-			UCHAR ModRM = CipInitialize[i + PrefixSkip + 1];
-			UCHAR Mod = (ModRM >> 6) & 0x3;
-			UCHAR Rm = ModRM & 0x7;
-
-			if (Mod == 0 && Rm == 5) // mov [rip+disp32], r32 // mod = 0, R/M = 101
-			{
-				Relative = *reinterpret_cast<PLONG>(CipInitialize + i + PrefixSkip + 2);
-				break;
-			}
-		}
-
-		i += hs.len;
-
-	} while (i < 256);
-
-	const PUCHAR MappedCiOptions = CipInitialize + i + hs.len + Relative;
-
-	// g_CiOptions is in .data or (newer builds) "CiPolicy"
-	if (!AddressIsInSection(static_cast<PUCHAR>(MappedBase), MappedCiOptions, NtHeaders, ".data") &&
-		!AddressIsInSection(static_cast<PUCHAR>(MappedBase), MappedCiOptions, NtHeaders, "CiPolicy"))
-		return 0;
-
-	*gCiOptionsAddress = CiDllBase + MappedCiOptions - static_cast<PUCHAR>(MappedBase);
-
-	return Relative;
+        // Only the unprefixed or single-REX form has the expected RIP displacement layout.
+        const PUCHAR Instruction = Base + CipOffset + i;
+        const SIZE_T Prefix = hs.len == 7 && (Instruction[0] & 0xF0) == 0x40 ? 1 : 0;
+        if (hs.len == 6 + Prefix && (Prefix == 0 || (Instruction[0] & 0x08) == 0) &&
+            Instruction[Prefix] == 0x89 &&
+            (Instruction[Prefix + 1] & 0xC7) == 0x05)
+        {
+            LONG CandidateRelative = 0;
+            RtlCopyMemory(&CandidateRelative, Instruction + Prefix + 2, sizeof(CandidateRelative));
+            SIZE_T Candidate = 0;
+            if (ResolveRelativeTarget(CipOffset + i, hs.len, CandidateRelative, ImageSize, &Candidate) &&
+                Candidate <= ImageSize - sizeof(ULONG) &&
+                (AddressIsInSection(Base, Base + Candidate, NtHeaders, ".data") ||
+                 AddressIsInSection(Base, Base + Candidate, NtHeaders, "CiPolicy")))
+            {
+                if (Found)
+                    return 0;
+                Found = TRUE;
+                DataOffset = Candidate;
+            }
+        }
+        i += hs.len;
+    }
+    if (!Found || CiDllBase > static_cast<ULONG_PTR>(~static_cast<ULONG_PTR>(0)) - DataOffset)
+        return 0;
+    *gCiOptionsAddress = CiDllBase + DataOffset;
+    return 1;
 }
 
 static
@@ -210,9 +215,13 @@ FindCiOptionsVariable(
 	constexpr CHAR NtoskrnlExe[] = "ntoskrnl.exe";
 	constexpr CHAR CiDll[] = "CI.dll";
 
-	_snwprintf(Path, MAX_PATH / sizeof(WCHAR), L"%ls\\System32\\%hs",
+	const int PathLength = _snwprintf(Path, ARRAYSIZE(Path), L"%ls\\System32\\%hs",
 		SharedUserData->NtSystemRoot,
 		NtCurrentPeb()->OSBuildNumber >= 9200 ? CiDll : NtoskrnlExe);
+
+	if (PathLength < 0 || PathLength >= static_cast<int>(ARRAYSIZE(Path)))
+		return STATUS_NAME_TOO_LONG;
+	Path[ARRAYSIZE(Path) - 1] = L'\0';
 
 	PVOID MappedBase;
 	SIZE_T ViewSize;
@@ -232,8 +241,7 @@ FindCiOptionsVariable(
 			goto Exit;
 
 		ULONG_PTR gCiOptionsAddress;
-		const LONG Relative = FindCiOptions(MappedBase, CiDllBase, &gCiOptionsAddress);
-		if (Relative != 0)
+		if (FindCiOptions(MappedBase, ViewSize, CiDllBase, &gCiOptionsAddress))
 		{
 			*CiOptionsAddress = reinterpret_cast<PVOID>(gCiOptionsAddress);
 			Status = STATUS_SUCCESS;
@@ -252,8 +260,7 @@ FindCiOptionsVariable(
 			goto Exit;
 
 		ULONG_PTR gCiEnabledAddress;
-		const LONG Relative = FindCiEnabled(MappedBase, ViewSize, KernelBase, &gCiEnabledAddress);
-		if (Relative != 0)
+		if (FindCiEnabled(MappedBase, ViewSize, KernelBase, &gCiEnabledAddress))
 		{
 			*CiOptionsAddress = reinterpret_cast<PVOID>(gCiEnabledAddress);
 			Status = STATUS_SUCCESS;
@@ -307,7 +314,8 @@ GetVbsReportFlags(
 	)
 {
 	UINT8 Flags = 0;
-	SYSTEM_CODEINTEGRITY_INFORMATION CodeIntegrityInfo = { sizeof(SYSTEM_CODEINTEGRITY_INFORMATION) };
+	SYSTEM_CODEINTEGRITY_INFORMATION CodeIntegrityInfo = {};
+	CodeIntegrityInfo.Length = sizeof(CodeIntegrityInfo);
 	NTSTATUS Status = NtQuerySystemInformation(SystemCodeIntegrityInformation,
 											&CodeIntegrityInfo,
 											sizeof(CodeIntegrityInfo),
@@ -317,7 +325,7 @@ GetVbsReportFlags(
 			(CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED | CODEINTEGRITY_OPTION_HVCI_IUM_ENABLED)) != 0)
 		Flags |= EFIMIRAGE_VBS_CI_REPORTED;
 
-	SYSTEM_ISOLATED_USER_MODE_INFORMATION IumInfo = { 0 };
+	SYSTEM_ISOLATED_USER_MODE_INFORMATION IumInfo = {};
 	Status = NtQuerySystemInformation(SystemIsolatedUserModeInformation,
 									&IumInfo,
 									sizeof(IumInfo),
@@ -358,7 +366,7 @@ WriteToCiOptions(
 
 //
 // Adds the HVCI bits a real memory-integrity machine carries in g_CiOptions, leaving the low
-// enforcement bits alone. Used by -V so kernel drivers that read the variable directly see the
+// enforcement bits alone. Used by -a so kernel drivers that read the variable directly see the
 // same value they would on a VBS machine.
 //
 NTSTATUS
@@ -367,6 +375,10 @@ SetCiOptionsHvciBits(
 {
 	PVOID CiOptionsAddress;
 	NTSTATUS Status = FindCiOptionsVariable(&CiOptionsAddress);
+	if (!NT_SUCCESS(Status))
+		return Status;
+
+	Status = TestSetVariableHook();
 	if (!NT_SUCCESS(Status))
 		return Status;
 
@@ -466,11 +478,6 @@ WriteToCiOptions(
 	if (OldCiOptionsValue != nullptr)
 		*OldCiOptionsValue = CODEINTEGRITY_OPTION_ENABLED;
 
-	// First check if the hook is enabled and working
-	NTSTATUS Status = TestSetVariableHook();
-	if (!NT_SUCCESS(Status))
-		return Status;
-
 	// Number of bytes to write: 1 on Windows 7, 4 on lesser OSes
 	const UINT32 CiPatchSize = NtCurrentPeb()->OSBuildNumber >= 9200
 		? sizeof(UINT32)
@@ -491,7 +498,7 @@ WriteToCiOptions(
 	// Call NtSetSystemEnvironmentValueEx -> [...] -> hal!HalSetEnvironmentVariableEx -> hal!HalEfiSetEnvironmentVariable -> EfiRT->SetVariable.
 	// On Windows >= 8 it is possible to use SetFirmwareEnvironmentVariableExW. We use the syscall directly because it exists on Windows 7 and Vista.
 	UNICODE_STRING VariableName = RTL_CONSTANT_STRING(EFIMIRAGE_BACKDOOR_VARIABLE_NAME);
-	Status = NtSetSystemEnvironmentValueEx(&VariableName,
+	NTSTATUS Status = NtSetSystemEnvironmentValueEx(&VariableName,
 											EFIMIRAGE_BACKDOOR_VARIABLE_GUID,
 											&BackdoorData,
 											EFIMIRAGE_BACKDOOR_VARIABLE_DATASIZE,
@@ -519,7 +526,8 @@ NTSTATUS
 AdjustCiOptions(
 	_In_ ULONG CiOptionsValue,
 	_Out_opt_ PULONG OldCiOptionsValue,
-	_In_ BOOLEAN ReadOnly
+	_In_ BOOLEAN ReadOnly,
+	_In_ BOOLEAN PreserveHvciBits
 	)
 {
 	if (OldCiOptionsValue != nullptr)
@@ -536,10 +544,13 @@ AdjustCiOptions(
 
 	Printf(L"%ls at 0x%p.\n", (NtCurrentPeb()->OSBuildNumber >= 9200 ? L"CI!g_CiOptions" : L"nt!g_CiEnabled"), CiOptionsAddress);
 
-	// A real HVCI machine keeps the HVCI bits in this dword; only the low enforcement bits change
-	// when DSE is toggled. Read the current value first so those bits survive the update.
+	// Preserve real HVCI bits for ordinary toggles, but honor every bit of an explicit -e value.
 	ULONG Current = 0;
-	if (!ReadOnly)
+	Status = TestSetVariableHook();
+	if (!NT_SUCCESS(Status))
+		return Status;
+
+	if (!ReadOnly && PreserveHvciBits)
 	{
 		CONST NTSTATUS ReadStatus = WriteToCiOptions(CiOptionsAddress, 0, &Current, TRUE);
 		if (!NT_SUCCESS(ReadStatus))
@@ -552,7 +563,7 @@ AdjustCiOptions(
 
 	// Enable/disable CI
 	Status = WriteToCiOptions(CiOptionsAddress,
-							ReadOnly ? CiOptionsValue : (CiOptionsValue | Current),
+							CiOptionsValue | Current,
 							OldCiOptionsValue,
 							ReadOnly);
 	return Status;

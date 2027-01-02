@@ -29,8 +29,8 @@ not install host packages. Wine and MSVC are not needed for cross-compilation.
 `just test-unit` also needs GCC and the pinned EDK2/Zydis headers from bootstrap. It compiles
 the loader and driver with native firmware mocks to check configuration boundaries and
 boot-attempt lifetimes; it does not boot firmware or execute Windows images.
-`just test-emulation` boots the images in OVMF and needs the private QEMU + OVMF
-under `.tooling/`; prepare it once with `python3 scripts/test/fetch-ovmf.py`
+`just test-emulation` boots the images in OVMF using system QEMU/OVMF packages when
+available, or the private `.tooling/` copy prepared with `python3 scripts/test/fetch-ovmf.py`
 (see `docs/secureboot.md`). `just doctor` checks
 build tools and dependency checkouts, not Windows/firmware runtime compatibility.
 
@@ -74,13 +74,14 @@ and replaces the same-named asset.
 Release notes come from the section of `CHANGELOG.md` whose version matches the tag exactly:
 `2.2.0` selects `## [2.2.0]`, not `[Unreleased]`, `[2.2.01]`, or `[v2.2.0]`. Missing, empty, or
 duplicate version sections fail the release job before a GitHub Release is created. Preview the
-selection locally with `python3 scripts/release-notes.py -- 2.2.0`.
+selection and metadata check with `python3 scripts/release-notes.py --verify-metadata -- 2.2.3`.
 
 CI and build jobs use read-only repository permissions. Only the tag-only release job has
 `contents: write`, using the built-in `GITHUB_TOKEN`; no extra repository secrets are required.
 Checkout credentials are not persisted. Neither workflow signs binaries or installs them on a
-machine. OVMF emulation and live Windows tests remain separate from these workflows; use
-`just test-emulation` locally for the firmware suites.
+machine. CI runs both OVMF suites on release, debug, and noopt images. Live Windows tests remain
+separate from these workflows. Tagged releases also refuse a tag that disagrees with the package,
+module, or Windows resource versions.
 
 ### Preparing a release
 
@@ -123,7 +124,7 @@ out/                     ignored: intermediate and component build products
   logs/                  complete component build output
   bootstrap/             generated Python requirements
 dist/<profile>/          ignored: complete, verified deployment bundle
-.scratch/                ignored: temporary regression-test workspaces
+.local/                  ignored: temporary regression-test workspaces
 .tooling/                ignored: private QEMU + OVMF for the emulation tests
 ```
 
@@ -191,6 +192,11 @@ file set and recomputes checksums, including the installer, as well as inspectin
 PE headers. It does not prove that a bundle matches later source edits, nor that
 it will boot.
 The pipeline does not sign images or create boot entries.
+
+With Wine installed, `python3 scripts/test/test-windows-cli.py release` runs the built
+Windows utility and checks exact command parsing without changing host firmware state.
+`scripts/test/windev-smoke.ps1` exercises it on Windows; when the driver is loaded,
+that smoke test restores the original CI value after the write test.
 
 ### Logs and cleanup
 
@@ -278,10 +284,9 @@ optional native-subsystem builds, bundle verification, and the pipeline
 regression suite. Debug/noopt/native builds left the release bundle unchanged.
 Existing pinned dependencies were reused.
 
-GCC reports loader LTO type-mismatch warnings for `BmRepairAllControllers`,
-`BmSetMemoryTypeInformationVariable`, and `BmIsAutoCreateBootOption` against the
-pinned EDK2 declarations. These remain in the logs; build success is not runtime
-validation, and this build baseline does not alter those upstream functions.
+The loader uses the pinned EDK2 declarations for its private boot manager calls. Build all
+three profiles when changing those calls: `noopt` exposes ABI mismatches that LTO may hide.
+A successful build is not a substitute for booting the images under OVMF or on Windows.
 
 ### Runtime testing
 

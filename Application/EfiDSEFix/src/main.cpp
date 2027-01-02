@@ -25,18 +25,62 @@ PrintUsage(
 		L"", L"", L"", L"", L"");
 }
 
+static
+BOOLEAN
+ParseHexDword(
+	_In_ PCWCHAR Text,
+	_Out_ PULONG Value
+	)
+{
+	if (Text[0] == L'0' && (Text[1] == L'x' || Text[1] == L'X'))
+		Text += 2;
+	if (*Text == L'\0')
+		return FALSE;
+
+	ULONG Result = 0;
+	for (; *Text != L'\0'; ++Text)
+	{
+		const WCHAR c = *Text;
+		const ULONG Digit = c >= L'0' && c <= L'9' ? c - L'0' :
+			c >= L'a' && c <= L'f' ? c - L'a' + 10 :
+			c >= L'A' && c <= L'F' ? c - L'A' + 10 : 16;
+		if (Digit >= 16 || Result > (ULONG_MAX - Digit) / 16)
+			return FALSE;
+		Result = Result * 16 + Digit;
+	}
+	*Value = Result;
+	return TRUE;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
 	NT_ASSERT(argc != 0);
 
-	if (argc <= 1 || argc > 3 ||
-		(argc == 3 && wcstoul(argv[2], nullptr, 16) == 0) ||
-		wcsncmp(argv[1], L"-h", sizeof(L"-h") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--help", sizeof(L"--help") / sizeof(WCHAR) - 1) == 0)
+	if (argc == 1 || (argc == 2 && (wcscmp(argv[1], L"-h") == 0 || wcscmp(argv[1], L"--help") == 0)))
 	{
-		// Print help text
 		PrintUsage(argv[0]);
 		return 0;
+	}
+
+	const BOOLEAN Enable = wcscmp(argv[1], L"-e") == 0 || wcscmp(argv[1], L"--enable") == 0;
+	const BOOLEAN Known = Enable ||
+		wcscmp(argv[1], L"-r") == 0 || wcscmp(argv[1], L"--read") == 0 ||
+		wcscmp(argv[1], L"-d") == 0 || wcscmp(argv[1], L"--disable") == 0 ||
+		wcscmp(argv[1], L"-c") == 0 || wcscmp(argv[1], L"--check") == 0 ||
+		wcscmp(argv[1], L"-i") == 0 || wcscmp(argv[1], L"--info") == 0 ||
+		wcscmp(argv[1], L"-s") == 0 || wcscmp(argv[1], L"--secureboot") == 0 ||
+		wcscmp(argv[1], L"-v") == 0 || wcscmp(argv[1], L"--vbs") == 0 ||
+		wcscmp(argv[1], L"-a") == 0 || wcscmp(argv[1], L"--vbsapply") == 0;
+	ULONG ExplicitValue = 0;
+	if (!Known || argc > (Enable ? 3 : 2) || (argc == 3 && (!Enable || !ParseHexDword(argv[2], &ExplicitValue))))
+	{
+		PrintUsage(argv[0]);
+		return STATUS_INVALID_PARAMETER;
+	}
+	if (Enable && argc == 3 && NtCurrentPeb()->OSBuildNumber < 9200)
+	{
+		PrintUsage(argv[0]);
+		return STATUS_INVALID_PARAMETER;
 	}
 
 	// All remaining commands require admin privileges
@@ -61,25 +105,25 @@ int wmain(int argc, wchar_t** argv)
 	ULONG CiOptionsValue;
 	BOOLEAN ReadOnly = FALSE;
 
-	if (wcsncmp(argv[1], L"-r", sizeof(L"-r") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--read", sizeof(L"--read") / sizeof(WCHAR) - 1) == 0)
+	if (wcscmp(argv[1], L"-r") == 0 ||
+		wcscmp(argv[1], L"--read") == 0)
 	{
 		CiOptionsValue = 0;
 		ReadOnly = TRUE;
 		Printf(L"Querying %ls value...\n", CiOptionsName);
 	}
-	else if (wcsncmp(argv[1], L"-d", sizeof(L"-d") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--disable", sizeof(L"--disable") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-d") == 0 ||
+		wcscmp(argv[1], L"--disable") == 0)
 	{
 		CiOptionsValue = 0;
 		Printf(L"Disabling DSE...\n");
 	}
-	else if (wcsncmp(argv[1], L"-e", sizeof(L"-e") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--enable", sizeof(L"--enable") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-e") == 0 ||
+		wcscmp(argv[1], L"--enable") == 0)
 	{
 		if (Win8OrHigher)
 		{
-			CiOptionsValue = argc == 3 ? wcstoul(argv[2], nullptr, 16) : EnabledCiOptionsValue;
+			CiOptionsValue = argc == 3 ? ExplicitValue : EnabledCiOptionsValue;
 			Printf(L"(Re)enabling DSE [%ls value = 0x%lX]...\n", CiOptionsName, CiOptionsValue);
 		}
 		else
@@ -88,8 +132,8 @@ int wmain(int argc, wchar_t** argv)
 			Printf(L"(Re)enabling DSE...\n");
 		}
 	}
-	else if (wcsncmp(argv[1], L"-c", sizeof(L"-c") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--check", sizeof(L"--check") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-c") == 0 ||
+		wcscmp(argv[1], L"--check") == 0)
 	{
 		Printf(L"Checking for working EFI SetVariable hook...\n");
 		Status = TestSetVariableHook();
@@ -97,26 +141,26 @@ int wmain(int argc, wchar_t** argv)
 			Printf(L"Success.\n");
 		goto Exit;
 	}
-	else if (wcsncmp(argv[1], L"-i", sizeof(L"-i") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--info", sizeof(L"--info") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-i") == 0 ||
+		wcscmp(argv[1], L"--info") == 0)
 	{
 		Status = DumpSystemInformation();
 		goto Exit;
 	}
-	else if (wcsncmp(argv[1], L"-s", sizeof(L"-s") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--secureboot", sizeof(L"--secureboot") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-s") == 0 ||
+		wcscmp(argv[1], L"--secureboot") == 0)
 	{
 		Status = ReportSecureBootState();
 		goto Exit;
 	}
-	else if (wcsncmp(argv[1], L"-a", sizeof(L"-a") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--vbsapply", sizeof(L"--vbsapply") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-a") == 0 ||
+		wcscmp(argv[1], L"--vbsapply") == 0)
 	{
 		Status = ApplyVbsState();
 		goto Exit;
 	}
-	else if (wcsncmp(argv[1], L"-v", sizeof(L"-v") / sizeof(WCHAR) - 1) == 0 ||
-		wcsncmp(argv[1], L"--vbs", sizeof(L"--vbs") / sizeof(WCHAR) - 1) == 0)
+	else if (wcscmp(argv[1], L"-v") == 0 ||
+		wcscmp(argv[1], L"--vbs") == 0)
 	{
 		Status = ReportVbsState();
 		goto Exit;
@@ -130,7 +174,7 @@ int wmain(int argc, wchar_t** argv)
 
 	// Call EFI runtime SetVariable service and write new value to g_CiOptions/g_CiEnabled
 	ULONG OldCiOptionsValue;
-	Status = AdjustCiOptions(CiOptionsValue, &OldCiOptionsValue, ReadOnly);
+	Status = AdjustCiOptions(CiOptionsValue, &OldCiOptionsValue, ReadOnly, !Enable || argc != 3);
 
 	// Print result
 	if (!NT_SUCCESS(Status))

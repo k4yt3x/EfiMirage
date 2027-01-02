@@ -84,26 +84,25 @@ AsmEnableCet(
 	VOID
 	);
 
-//
-// Disables write protection if it is currently enabled.
-// Returns the current CET and WP states for use when calling EnableWriteProtect().
-//
-VOID
-EFIAPI
-DisableWriteProtect(
-	OUT BOOLEAN *WpEnabled,
-	OUT BOOLEAN *CetEnabled
-	);
+// CET must be disabled and re-enabled in the same function frame: AsmDisableCet skips
+// its own shadow-stack entry while CET is off, but cannot skip a caller's return address.
+#define BEGIN_WP_WRITE(Cr0, CetEnabled) \
+	do { \
+		(Cr0) = AsmReadCr0(); \
+		(CetEnabled) = ((Cr0) & CR0_WP) != 0 && (AsmReadCr4() & CR4_CET) != 0; \
+		if ((Cr0) & CR0_WP) { \
+			if (CetEnabled) AsmDisableCet(); \
+			AsmWriteCr0((Cr0) & ~CR0_WP); \
+		} \
+	} while (FALSE)
 
-//
-// Enables write protection if it was previously enabled.
-//
-VOID
-EFIAPI
-EnableWriteProtect(
-	IN BOOLEAN WpEnabled,
-	IN BOOLEAN CetEnabled
-	);
+#define END_WP_WRITE(Cr0, CetEnabled) \
+	do { \
+		if ((Cr0) & CR0_WP) { \
+			AsmWriteCr0(Cr0); \
+			if (CetEnabled) AsmEnableCet(); \
+		} \
+	} while (FALSE)
 
 //
 // Wrapper for CopyMem() that disables write protection prior to copying if needed.
@@ -184,6 +183,18 @@ SetConsoleTextColour(
 EFI_STATUS
 EFIAPI
 FindPattern(
+	IN CONST UINT8* Pattern,
+	IN UINT8 Wildcard,
+	IN UINT32 PatternLength,
+	IN CONST VOID* Base,
+	IN UINT32 Size,
+	OUT VOID **Found
+	);
+
+// Refuses ambiguous matches instead of modifying an arbitrary first site.
+EFI_STATUS
+EFIAPI
+FindUniquePattern(
 	IN CONST UINT8* Pattern,
 	IN UINT8 Wildcard,
 	IN UINT32 PatternLength,

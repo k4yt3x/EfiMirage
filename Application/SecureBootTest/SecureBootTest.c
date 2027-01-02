@@ -125,12 +125,12 @@ UefiMain(
 	UINT32 Attributes = 0;
 	UINTN Size = sizeof(Value);
 	EFI_STATUS Status = ReadFakeVariable(EFI_SECURE_BOOT_MODE_NAME, &Attributes, &Size, &Value);
-	Print(L"SecureBoot baseline: status %llx, value %u, size %u\r\n", (UINT64)Status, Value, Size);
+	Print(L"SecureBoot baseline: status %llx, value %u, size %u\r\n", (UINT64)Status, Value, (UINT32)Size);
 	BOOLEAN RealSecureBootOff = EFI_ERROR(Status) || Value == 0;
 	Value = 0xFF;
 	Size = sizeof(Value);
 	Status = ReadFakeVariable(EFI_SETUP_MODE_NAME, &Attributes, &Size, &Value);
-	Print(L"SetupMode baseline: status %llx, value %u, size %u\r\n", (UINT64)Status, Value, Size);
+	Print(L"SetupMode baseline: status %llx, value %u, size %u\r\n", (UINT64)Status, Value, (UINT32)Size);
 	BOOLEAN RealSetupModeOn = EFI_ERROR(Status) || Value != 0;
 	Print(L"Firmware before configuration: SecureBoot off %u, SetupMode on %u\r\n", RealSecureBootOff, RealSetupModeOn);
 	Check(RealSecureBootOff && RealSetupModeOn, L"firmware is not already in secure boot mode");
@@ -245,7 +245,7 @@ UefiMain(
 	Check(EFI_ERROR(Status) || Value == 0, L"SecureBoot no longer reads as enabled once turned off");
 
 Done:
-	Print(L"RESULT: %u passed, %u failed\r\n", mPassed, mFailed);
+	Print(L"RESULT: %u passed, %u failed\r\n", (UINT32)mPassed, (UINT32)mFailed);
 	gBS->Exit(ImageHandle, mFailed == 0 ? EFI_SUCCESS : EFI_ABORTED, 0, NULL);
 
 	return EFI_SUCCESS;

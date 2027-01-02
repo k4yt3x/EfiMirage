@@ -29,8 +29,10 @@ AsmEnableCet PROC
 	bts eax, N_CR4_CET			; set CR4_CET
 	mov cr4, rax
 
-	; Use jmp to skip check for 'ret'
+	; The caller's shadow stack still holds its own return address. Skip the
+	; unmatched return from this helper; notrack also permits an IBT-enabled caller.
 	pop rax
+	db 03Eh
 	jmp rax
 AsmEnableCet ENDP
 

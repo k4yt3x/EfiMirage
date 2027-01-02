@@ -29,9 +29,12 @@ RtlSleep(
 	if (EFI_ERROR(Status))
 		return RtlStall(Milliseconds); // Fall back to stalling CPU
 
-	gBS->SetTimer(TimerEvent,
-				TimerRelative,
-				EFI_TIMER_PERIOD_MILLISECONDS(Milliseconds));
+	Status = gBS->SetTimer(TimerEvent, TimerRelative, EFI_TIMER_PERIOD_MILLISECONDS(Milliseconds));
+	if (EFI_ERROR(Status))
+	{
+		gBS->CloseEvent(TimerEvent);
+		return RtlStall(Milliseconds);
+	}
 
 	UINTN Index;
 	Status = gBS->WaitForEvent(1, &TimerEvent, &Index);
@@ -73,26 +76,21 @@ AppendKernelPatchMessage(
 	...
 	)
 {
-	ASSERT(gKernelPatchInfo.BufferSize % sizeof(CHAR16) == 0);
-	ASSERT(gKernelPatchInfo.BufferSize < sizeof(gKernelPatchInfo.Buffer));
+	// Each message is NUL-terminated, followed by a second NUL that terminates the list.
+	// Keep room for both after formatting even if the buffer is nearly full.
+	if (gKernelPatchInfo.BufferSize % sizeof(CHAR16) != 0 ||
+		gKernelPatchInfo.BufferSize >= sizeof(gKernelPatchInfo.Buffer) - 3 * sizeof(CHAR16))
+		return;
 
+	CONST UINTN Remaining = sizeof(gKernelPatchInfo.Buffer) - gKernelPatchInfo.BufferSize - 2 * sizeof(CHAR16);
 	VA_LIST VaList;
 	VA_START(VaList, Format);
 	CONST UINTN NumCharsPrinted = UnicodeVSPrint(gKernelPatchInfo.Buffer + (gKernelPatchInfo.BufferSize / sizeof(CHAR16)),
-												sizeof(gKernelPatchInfo.Buffer) - gKernelPatchInfo.BufferSize,
-												Format,
-												VaList);
+												Remaining, Format, VaList);
 	VA_END(VaList);
 
-	ASSERT(gKernelPatchInfo.BufferSize + (NumCharsPrinted * sizeof(CHAR16)) < sizeof(gKernelPatchInfo.Buffer));
-	gKernelPatchInfo.BufferSize += (NumCharsPrinted * sizeof(CHAR16));
-
-	// Paranoid null terminator (UnicodeVSPrint should do this)
-	*(gKernelPatchInfo.Buffer + (gKernelPatchInfo.BufferSize / sizeof(CHAR16))) = CHAR_NULL;
-
-	// Separate the next message using the null terminator. This is because most Print() implementations crap out
-	// after ~4 lines (depending on PCDs), so we will print the final buffer using multiple calls to Print()
-	gKernelPatchInfo.BufferSize += sizeof(CHAR16);
+	gKernelPatchInfo.BufferSize += (NumCharsPrinted + 1) * sizeof(CHAR16);
+	gKernelPatchInfo.Buffer[gKernelPatchInfo.BufferSize / sizeof(CHAR16)] = CHAR_NULL;
 }
 
 VOID
@@ -104,8 +102,8 @@ PrintKernelPatchInfo(
 	ASSERT(gST->ConOut != NULL);
 
 	UINTN NumChars = gKernelPatchInfo.BufferSize / sizeof(CHAR16);
-	if (NumChars * sizeof(CHAR16) >= sizeof(gKernelPatchInfo.Buffer) - sizeof(CHAR16))
-		NumChars = sizeof(gKernelPatchInfo.Buffer) - (2 * sizeof(CHAR16)); // Avoid buffer overrun
+	if (NumChars > ARRAY_SIZE(gKernelPatchInfo.Buffer) - 2)
+		NumChars = ARRAY_SIZE(gKernelPatchInfo.Buffer) - 2;
 
 	CHAR16* String = gKernelPatchInfo.Buffer;
 	String[NumChars] = String[NumChars + 1] = CHAR_NULL; // Ensure we have a double null terminator at the end
@@ -119,40 +117,6 @@ PrintKernelPatchInfo(
 	}
 }
 
-VOID
-EFIAPI
-DisableWriteProtect(
-	OUT BOOLEAN *WpEnabled,
-	OUT BOOLEAN *CetEnabled
-	)
-{
-	CONST UINTN Cr0 = AsmReadCr0();
-	*WpEnabled = (Cr0 & CR0_WP) != 0;
-	*CetEnabled = (AsmReadCr4() & CR4_CET) != 0;
-
-	if (*WpEnabled)
-	{
-		if (*CetEnabled)
-			AsmDisableCet();
-		AsmWriteCr0(Cr0 & ~CR0_WP);
-	}
-}
-
-VOID
-EFIAPI
-EnableWriteProtect(
-	IN BOOLEAN WpEnabled,
-	IN BOOLEAN CetEnabled
-	)
-{
-	if (WpEnabled)
-	{
-		AsmWriteCr0(AsmReadCr0() | CR0_WP);
-		if (CetEnabled)
-			AsmEnableCet();
-	}
-}
-
 VOID*
 EFIAPI
 CopyWpMem(
@@ -161,12 +125,13 @@ CopyWpMem(
 	IN UINTN Length
 	)
 {
-	BOOLEAN WpEnabled, CetEnabled;
-	DisableWriteProtect(&WpEnabled, &CetEnabled);
+	UINTN Cr0;
+	BOOLEAN CetEnabled;
+	BEGIN_WP_WRITE(Cr0, CetEnabled);
 
 	VOID* Result = CopyMem(Destination, Source, Length);
-	
-	EnableWriteProtect(WpEnabled, CetEnabled);
+
+	END_WP_WRITE(Cr0, CetEnabled);
 	return Result;
 }
 
@@ -178,12 +143,13 @@ SetWpMem(
 	IN UINT8 Value
 	)
 {
-	BOOLEAN WpEnabled, CetEnabled;
-	DisableWriteProtect(&WpEnabled, &CetEnabled);
+	UINTN Cr0;
+	BOOLEAN CetEnabled;
+	BEGIN_WP_WRITE(Cr0, CetEnabled);
 
 	VOID* Result = SetMem(Destination, Length, Value);
-	
-	EnableWriteProtect(WpEnabled, CetEnabled);
+
+	END_WP_WRITE(Cr0, CetEnabled);
 	return Result;
 }
 
@@ -206,7 +172,9 @@ StrniCmp(
 	IN UINTN Length
 	)
 {
-	if (FirstString == NULL || SecondString == NULL || Length == 0)
+	if (FirstString == NULL || SecondString == NULL)
+		return FirstString == SecondString ? 0 : (FirstString == NULL ? -1 : 1);
+	if (Length == 0)
 		return 0;
 
 	CHAR16 UpperFirstChar = CharToUpper(*FirstString);
@@ -279,17 +247,28 @@ WaitForKey(
 	{
 		UINTN Index = 0;
 		if (Tpl <= TPL_APPLICATION)
-			gBS->WaitForEvent(1, (VOID**)(gTextInputEx != NULL ? gTextInputEx->WaitForKeyEx : gST->ConIn->WaitForKey), &Index);
+		{
+			EFI_EVENT KeyEvent = gTextInputEx != NULL ? gTextInputEx->WaitForKeyEx : gST->ConIn->WaitForKey;
+			Status = gBS->WaitForEvent(1, &KeyEvent, &Index);
+		}
 		else
-			RtlStall(1); // WaitForEvent() unavailable, burn CPU
+			Status = RtlStall(1); // WaitForEvent() is unavailable at TPL_NOTIFY.
+		if (EFI_ERROR(Status))
+		{
+			Print(L"Input unavailable (%r); continuing boot.\r\n", Status);
+			return TRUE;
+		}
 
-		// At TPL_APPLICATION, we will always get EFI_SUCCESS (barring hardware failures). At higher TPLs we may also get EFI_NOT_READY
 		Status = gTextInputEx != NULL
 			? gTextInputEx->ReadKeyStrokeEx(gTextInputEx, &KeyData)
 			: gST->ConIn->ReadKeyStroke(gST->ConIn, &KeyData.Key);
 	}
 
-	ASSERT_EFI_ERROR(Status);
+	if (EFI_ERROR(Status))
+	{
+		Print(L"Cannot read a key (%r); continuing boot.\r\n", Status);
+		return TRUE;
+	}
 	return KeyData.Key.ScanCode != SCAN_ESC;
 }
 
@@ -301,9 +280,9 @@ SetConsoleTextColour(
 	)
 {
 	CONST INT32 OriginalAttribute = gST->ConOut->Mode->Attribute;
-	CONST UINTN BackgroundColour = (UINTN)((OriginalAttribute >> 4) & 0x7);
+	CONST UINTN BackgroundColour = (UINTN)OriginalAttribute & 0x70;
 
-	gST->ConOut->SetAttribute(gST->ConOut, (TextColour | BackgroundColour));
+	gST->ConOut->SetAttribute(gST->ConOut, (TextColour & 0x0f) | BackgroundColour);
 	if (ClearScreen)
 		gST->ConOut->ClearScreen(gST->ConOut);
 
@@ -322,13 +301,16 @@ FindPattern(
 	OUT VOID **Found
 	)
 {
-	if (Found == NULL || Pattern == NULL || Base == NULL)
+	if (Found == NULL || Pattern == NULL || Base == NULL || PatternLength == 0)
 		return EFI_INVALID_PARAMETER;
 
 	*Found = NULL;
+	if (Size < PatternLength)
+		return EFI_NOT_FOUND;
 
-	for (UINT8 *Address = (UINT8*)Base; Address < (UINT8*)((UINTN)Base + Size - PatternLength); ++Address)
+	for (UINTN Offset = 0; Offset <= (UINTN)Size - PatternLength; ++Offset)
 	{
+		CONST UINT8* Address = (CONST UINT8*)Base + Offset;
 		UINT32 i;
 		for (i = 0; i < PatternLength; ++i)
 		{
@@ -346,6 +328,33 @@ FindPattern(
 	return EFI_NOT_FOUND;
 }
 
+EFI_STATUS
+EFIAPI
+FindUniquePattern(
+	IN CONST UINT8* Pattern,
+	IN UINT8 Wildcard,
+	IN UINT32 PatternLength,
+	IN CONST VOID* Base,
+	IN UINT32 Size,
+	OUT VOID **Found
+	)
+{
+	EFI_STATUS Status = FindPattern(Pattern, Wildcard, PatternLength, Base, Size, Found);
+	if (EFI_ERROR(Status))
+		return Status;
+
+	CONST UINTN Offset = (UINTN)((UINT8*)*Found - (CONST UINT8*)Base) + 1;
+	VOID* Duplicate = NULL;
+	Status = FindPattern(Pattern, Wildcard, PatternLength, (CONST UINT8*)Base + Offset,
+		Size - (UINT32)Offset, &Duplicate);
+	if (Status == EFI_SUCCESS)
+	{
+		*Found = NULL;
+		return EFI_UNSUPPORTED;
+	}
+	return Status == EFI_NOT_FOUND ? EFI_SUCCESS : Status;
+}
+
 // For debugging non-working signatures. Not that I would ever need to do such a thing of course. Ha ha... ha
 // TODO: #ifdef EFI_DEBUG, this should keep a match count and continue until the end of the buffer, then ASSERT(MatchCount == 1)
 EFI_STATUS
@@ -359,20 +368,21 @@ FindPatternVerbose(
 	OUT VOID **Found
 	)
 {
-	if (Found == NULL || Pattern == NULL || Base == NULL)
+	if (Found == NULL || Pattern == NULL || Base == NULL || PatternLength == 0)
 		return EFI_INVALID_PARAMETER;
 
 	*Found = NULL;
+	if (Size < PatternLength)
+		return EFI_NOT_FOUND;
 
-	CONST UINTN Start = (UINTN)Base;
-	CONST UINTN End = Start + Size - PatternLength;
 	EFI_STATUS Status = EFI_NOT_FOUND;
 
 	UINT32 Max = 0;
 	UINT8 *AddrOfMax = NULL;
 
-	for (UINT8 *Address = (UINT8*)Start; Address < (UINT8*)End; ++Address)
+	for (UINTN Offset = 0; Offset <= (UINTN)Size - PatternLength; ++Offset)
 	{
+		UINT8* Address = (UINT8*)Base + Offset;
 		UINT32 i;
 		for (i = 0; i < PatternLength; ++i)
 		{
@@ -393,16 +403,16 @@ FindPatternVerbose(
 		}
 	}
 
-	Print(L"\r\nBest match: %lu/%lu matched at 0x%p\r\n", Max, PatternLength, (VOID*)AddrOfMax);
+	Print(L"\r\nBest match: %u/%u matched at 0x%p\r\n", Max, PatternLength, (VOID*)AddrOfMax);
 
 	for (UINT32 i = 0; i < PatternLength && AddrOfMax != NULL; ++i)
 	{
 		if (Pattern[i] != Wildcard && (*(AddrOfMax + i) != Pattern[i]))
-			Print(L"[%lu] [X] %02X != %02X\r\n", i, (*(AddrOfMax + i)), Pattern[i]); // Mismatch
+			Print(L"[%u] [X] %02X != %02X\r\n", i, (*(AddrOfMax + i)), Pattern[i]); // Mismatch
 		else if (Pattern[i] == Wildcard)
-			Print(L"[%lu] [ ] %02X\r\n", i, (*(AddrOfMax + i))); // Matched wildcard byte
+			Print(L"[%u] [ ] %02X\r\n", i, (*(AddrOfMax + i))); // Matched wildcard byte
 		else
-			Print(L"[%lu] [v] %02X\r\n", i, Pattern[i]); // Matched exact byte
+			Print(L"[%u] [v] %02X\r\n", i, Pattern[i]); // Matched exact byte
 	}
 
 	return Status;

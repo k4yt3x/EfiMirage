@@ -115,13 +115,14 @@ and runs one of two test applications against the driver. Both are part of the n
 | `boot` | every `GetVariable` call shape (size query, short buffer, oversized buffer, NULL pointers), attribute values, vendor GUID mismatch, pass-through, version and range checks, and reverting to the real state |
 | `runtime` | the same hook after `ExitBootServices()` and `SetVirtualAddressMap()`, where a missed pointer conversion faults |
 
-The host has no KVM, so the packages are fetched and unpacked into `.tooling/` instead of
-being installed:
+Install `qemu-system-x86` and `edk2-ovmf` with pacman. The test uses those packages
+when available; without package-manager access, `python3 scripts/test/fetch-ovmf.py`
+can prepare a private fallback under `.tooling/`. QEMU uses software emulation without
+requiring KVM.
 
 ```sh
-python3 scripts/test/fetch-ovmf.py   # once, needs network; Arch packages
-just efi release                     # the images under test
-just test-emulation                  # both variants
+just efi release     # the images under test
+just test-emulation  # both variants
 ```
 
 `set -e`-style pass/fail comes from the `[PASS]`/`[FAIL]`/`RESULT` lines the applications

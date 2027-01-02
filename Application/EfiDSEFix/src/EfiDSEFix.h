@@ -29,7 +29,8 @@ NTSTATUS
 AdjustCiOptions(
 	_In_ ULONG CiOptionsValue,
 	_Out_opt_ PULONG OldCiOptionsValue,
-	_In_ BOOLEAN ReadOnly
+	_In_ BOOLEAN ReadOnly,
+	_In_ BOOLEAN PreserveHvciBits
 	);
 
 BOOLEAN
@@ -61,6 +62,12 @@ ApplyVbsState(
 #define EFIMIRAGE_HVCI_OPTIONS_MASK 0x0001C000
 
 // pe.cpp
+PIMAGE_NT_HEADERS
+GetValidatedNtHeaders(
+	_In_ PVOID ImageBase,
+	_In_ SIZE_T ViewSize
+	);
+
 NTSTATUS
 MapFileSectionView(
 	_In_ PCWCHAR Filename,
@@ -79,6 +86,7 @@ AddressIsInSection(
 PVOID
 GetProcedureAddress(
 	_In_ ULONG_PTR DllBase,
+	_In_ SIZE_T ViewSize,
 	_In_ PCCH RoutineName
 	);
 
@@ -170,10 +178,15 @@ Printf(
 	static WCHAR Buffer[1024];
 	va_list VaList;
 	va_start(VaList, Format);
-	LONG Formatted = _vsnwprintf(Buffer, sizeof(Buffer) / sizeof(WCHAR) - 1, Format, VaList);
+	Buffer[0] = L'\0';
+	LONG Formatted = _vsnwprintf(Buffer, ARRAYSIZE(Buffer) - 1, Format, VaList);
+	va_end(VaList);
 	if (Formatted < 0)
-		Formatted = sizeof(Buffer) / sizeof(WCHAR) - 1;
-	ULONG N = (ULONG)Formatted;
+		return;
+	ULONG N = static_cast<ULONG>(Formatted);
+	if (N >= ARRAYSIZE(Buffer))
+		N = ARRAYSIZE(Buffer) - 1;
+	Buffer[N] = L'\0';
 #if defined(_NATIVE)
 	UNREFERENCED_PARAMETER(N);
 	UNICODE_STRING String;
@@ -193,7 +206,6 @@ Printf(
 		}
 	}
 #endif
-	va_end(VaList);
 }
 
 inline
@@ -214,12 +226,13 @@ WaitForKey(
 	)
 {
 	const HANDLE StdIn = NtCurrentPeb()->ProcessParameters->StandardInput;
-	INPUT_RECORD InputRecord = { 0 };
+	INPUT_RECORD InputRecord = {};
 	ULONG NumRead;
 	while (InputRecord.EventType != KEY_EVENT || !InputRecord.Event.KeyEvent.bKeyDown || InputRecord.Event.KeyEvent.dwControlKeyState !=
 		(InputRecord.Event.KeyEvent.dwControlKeyState & ~(RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED)))
 	{
-		ReadConsoleInputW(StdIn, &InputRecord, 1, &NumRead);
+		if (!ReadConsoleInputW(StdIn, &InputRecord, 1, &NumRead) || NumRead != 1)
+			return;
 	}
 }
 
@@ -300,8 +313,10 @@ WaitForKey(
 #endif
 
 #ifdef __cplusplus
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable:4309)
+#endif
 // Convenience utility
 // Usage: static_print<some_constant>()() gives the value as compiler warning C4305 or -Wconstant-conversion
 template<ULONG N>
@@ -309,7 +324,9 @@ struct static_print
 {
 	CONSTEXPR CHAR operator()() const { return N + 256; }
 };
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 #define PRINT_SIZE(T) { static_print<sizeof(T)>()(); }
 #define PRINT_OFFSET(T, V) { static_print<UFIELD_OFFSET(T, V)>()(); }

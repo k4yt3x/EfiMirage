@@ -9,7 +9,7 @@
 #   runtime  the same hook after ExitBootServices() and SetVirtualAddressMap(), where a missed
 #            pointer conversion would fault
 #
-# The firmware comes from a locally extracted edk2-ovmf package (see docs/secureboot.md).
+# Uses system QEMU/OVMF when available, otherwise the private .tooling/ installation.
 #
 # Usage: scripts/test/test-secureboot.sh [boot|runtime] [release|debug|noopt]
 set -eu
@@ -32,17 +32,25 @@ runtime) APP=SecureBootRuntimeTest ;;
 esac
 
 EFI_DIR="$ROOT/out/efi/$PROFILE"
-QEMU="$TOOLING/root/usr/bin/qemu-system-x86_64"
-CODE="$TOOLING/root/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
-VARS_TEMPLATE="$TOOLING/root/usr/share/edk2/x64/OVMF_VARS.4m.fd"
-
-[ -x "$QEMU" ] || { printf 'error: QEMU is missing; see docs/secureboot.md for the tooling setup\n' >&2; exit 2; }
-[ -f "$CODE" ] && [ -f "$VARS_TEMPLATE" ] || { printf 'error: OVMF firmware is missing from %s\n' "$TOOLING" >&2; exit 2; }
+QEMU=/usr/bin/qemu-system-x86_64
+CODE=/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd
+VARS_TEMPLATE=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+QEMU_LIB_PATH=${LD_LIBRARY_PATH:-}
+if [ ! -x "$QEMU" ] || [ ! -f "$CODE" ] || [ ! -f "$VARS_TEMPLATE" ]; then
+	QEMU="$TOOLING/root/usr/bin/qemu-system-x86_64"
+	CODE="$TOOLING/root/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
+	VARS_TEMPLATE="$TOOLING/root/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+	QEMU_LIB_PATH="$TOOLING/root/usr/lib:$TOOLING/root/usr/lib64${QEMU_LIB_PATH:+:$QEMU_LIB_PATH}"
+fi
+[ -x "$QEMU" ] && [ -f "$CODE" ] && [ -f "$VARS_TEMPLATE" ] || {
+	printf 'error: QEMU/OVMF is missing; install qemu-system-x86 and edk2-ovmf\n' >&2
+	exit 2
+}
 [ -f "$EFI_DIR/EfiMirageDxe.efi" ] || { printf 'error: driver is missing; run just efi %s first\n' "$PROFILE" >&2; exit 2; }
 [ -f "$EFI_DIR/test/$APP.efi" ] || { printf 'error: %s is missing; run just efi %s first\n' "$APP" "$PROFILE" >&2; exit 2; }
 
-mkdir -p "$ROOT/.scratch"
-SCRATCH=$(mktemp -d "$ROOT/.scratch/secureboot.XXXXXX")
+mkdir -p "$ROOT/.local"
+SCRATCH=$(mktemp -d "$ROOT/.local/secureboot.XXXXXX")
 QEMU_PID=
 stop_qemu() {
 	if [ -n "$QEMU_PID" ]; then
@@ -61,7 +69,7 @@ cp "$EFI_DIR/EfiMirageDxe.efi" "$SCRATCH/esp/EFI/BOOT/EfiMirageDxe.efi"
 cp "$VARS_TEMPLATE" "$SCRATCH/OVMF_VARS.fd"
 LOG="$SCRATCH/serial.log"
 
-LD_LIBRARY_PATH="$TOOLING/root/usr/lib:$TOOLING/root/usr/lib64" \
+LD_LIBRARY_PATH="$QEMU_LIB_PATH" \
 	"$QEMU" \
 	-machine q35 -m 512 -smp 1 \
 	-display none -monitor none -serial "file:$LOG" \

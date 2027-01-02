@@ -28,7 +28,7 @@ case "$PROFILE" in
 esac
 if [ "$variant" = native ]; then set -- "$@" -D_NATIVE; fi
 # Keep the Vista ABI and use the same private ntdll imports as the MSVC build.
-set -- "$@" -fno-stack-protector -fno-asynchronous-unwind-tables \
+set -- "$@" -Wall -Wextra -Wformat -fno-stack-protector -fno-asynchronous-unwind-tables \
     -I "$COMPAT" -I "$SRC" -I "$ROOT/Include" \
     -I "$EDK2_DIR/MdePkg/Include" -I "$EDK2_DIR/MdePkg/Include/X64" \
     -D_M_AMD64 -DWINVER=0x0600 -D_WIN32_WINNT=0x0600 -DNTDDI_VERSION=0x06000200 \

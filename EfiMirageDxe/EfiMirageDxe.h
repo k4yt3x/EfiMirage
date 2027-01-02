@@ -38,6 +38,13 @@ SetVbsPolicyConfirmed(
 	IN BOOLEAN Confirmed
 	);
 
+// True only during a Windows boot that successfully wrote the VBS-disable policy.
+BOOLEAN
+EFIAPI
+IsVbsPolicyHidden(
+	VOID
+	);
+
 // Do not allow a second boot attempt to use an uncleared VBS safety marker.
 VOID
 EFIAPI

@@ -259,7 +259,7 @@ PEFI_IMAGE_NT_HEADERS
 EFIAPI
 RtlpImageNtHeaderEx(
 	IN CONST VOID* Base,
-	IN UINTN Size OPTIONAL
+	IN UINTN Size
 	);
 
 INPUT_FILETYPE
@@ -293,18 +293,11 @@ FindIATAddressForImport(
 	OUT VOID **FunctionIATAddress
 	);
 
-UINT32
-EFIAPI
-RvaToOffset(
-	IN PEFI_IMAGE_NT_HEADERS NtHeaders,
-	IN UINT32 Rva
-	);
-
 VOID*
 EFIAPI
-RtlpImageDirectoryEntryToDataEx(
+GetImageDirectory(
 	IN CONST VOID* Base,
-	IN BOOLEAN MappedAsImage,
+	IN UINTN ImageSize,
 	IN UINT16 DirectoryEntry,
 	OUT UINT32 *Size
 	);
@@ -321,6 +314,7 @@ EFI_STATUS
 EFIAPI
 FindResourceDataById(
 	IN CONST VOID* ImageBase,
+	IN UINTN ImageSize,
 	IN UINT16 TypeId,
 	IN UINT16 NameId,
 	IN UINT16 LanguageId OPTIONAL,
@@ -332,6 +326,7 @@ EFI_STATUS
 EFIAPI
 GetPeFileVersionInfo(
 	IN CONST VOID* ImageBase,
+	IN UINTN ImageSize,
 	OUT UINT16* MajorVersion OPTIONAL,
 	OUT UINT16* MinorVersion OPTIONAL,
 	OUT UINT16* BuildNumber OPTIONAL,

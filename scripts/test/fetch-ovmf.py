@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Prepare a private QEMU + OVMF under .tooling/ without root.
+"""Prepare a private QEMU + OVMF under .tooling/ when pacman is unavailable.
 
-The agent host has no /dev/kvm and no system QEMU, and pacman needs root, so the
-packages are downloaded from the Arch mirror and unpacked into .tooling/root. The
-firmware is only used by scripts/test/test-secureboot.sh.
+Prefer pacman-managed qemu-system-x86 and edk2-ovmf. Without root access this
+script downloads packages from the Arch mirror into .tooling/root for firmware tests.
 
     python3 scripts/test/fetch-ovmf.py
 
-Idempotent: already downloaded packages are not fetched again. Re-run after a
-QEMU version bump by deleting .tooling/.
+Downloaded package archives are reused after checksum verification; repository
+indexes are refreshed each run so a new package version is discovered.
 """
 import hashlib
 import os
@@ -27,12 +26,13 @@ PKGS = os.path.join(TOOLING, "pkgs")
 PREFIX = os.path.join(TOOLING, "root")
 
 
-def fetch(url, path, sha256=""):
-    if not os.path.exists(path):
+def fetch(url, path, sha256="", refresh=False):
+    if refresh or not os.path.exists(path):
         subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", path + ".part", url], check=True)
         os.replace(path + ".part", path)
     if sha256:
-        digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        with open(path, "rb") as package:
+            digest = hashlib.file_digest(package, "sha256").hexdigest()
         if digest != sha256:
             os.unlink(path)
             sys.exit(f"checksum mismatch for {os.path.basename(path)}: {digest} != {sha256}")
@@ -42,7 +42,7 @@ def load_index():
     index = {}
     for repo in REPOS:
         db = os.path.join(TOOLING, repo + ".db")
-        fetch(f"{MIRROR}/{repo}/os/{ARCH}/{repo}.db", db)
+        fetch(f"{MIRROR}/{repo}/os/{ARCH}/{repo}.db", db, refresh=True)
         with tarfile.open(db) as tar:
             for member in tar:
                 if not member.name.endswith("/desc"):
@@ -97,7 +97,7 @@ def main():
     os.makedirs(PREFIX, exist_ok=True)
     for record in resolved.values():
         subprocess.run(["bsdtar", "-xf", os.path.join(PKGS, record["filename"]), "-C", PREFIX],
-                       check=True, stderr=subprocess.DEVNULL)
+                       check=True)
 
     for path in ("usr/bin/qemu-system-x86_64", "usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"):
         if not os.path.exists(os.path.join(PREFIX, path)):

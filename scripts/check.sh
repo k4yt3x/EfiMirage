@@ -7,8 +7,8 @@ cd "$ROOT"
 just --fmt --check
 for script in "$ROOT"/scripts/*.sh "$ROOT"/scripts/test/*.sh; do sh -n "$script"; done
 
-mkdir -p "$ROOT/.scratch"
-scratch=$(mktemp -d "$ROOT/.scratch/check.XXXXXX")
+mkdir -p "$ROOT/.local"
+scratch=$(mktemp -d "$ROOT/.local/check.XXXXXX")
 trap 'rm -rf -- "$scratch"' 0
 trap 'exit 130' INT
 trap 'exit 143' TERM

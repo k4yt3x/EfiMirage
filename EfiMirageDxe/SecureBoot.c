@@ -160,13 +160,14 @@ HookedGetVariable(
 	ASSERT(mOriginalGetVariable != NULL);
 
 	// Hide the VBS policy variable at runtime; winload has already consumed it by then.
-	if (gDriverConfig.FakeVbs != 0 && gEfiAtRuntime &&
+	if (gEfiAtRuntime && IsVbsPolicyHidden() &&
 		VariableName != NULL && VariableName[0] != CHAR_NULL && VendorGuid != NULL &&
 		CompareGuid(VendorGuid, (EFI_GUID*)&mMicrosoftVendorGuid) &&
-		StrnCmp(VariableName, mVbsPolicyDisabledName, (sizeof(mVbsPolicyDisabledName) / sizeof(CHAR16)) - 1) == 0)
+		StrnCmp(VariableName, mVbsPolicyDisabledName, sizeof(mVbsPolicyDisabledName) / sizeof(CHAR16)) == 0)
 	{
-		if (DataSize != NULL)
-			*DataSize = 0;
+		if (DataSize == NULL)
+			return EFI_INVALID_PARAMETER;
+		*DataSize = 0;
 		return EFI_NOT_FOUND;
 	}
 
@@ -199,14 +200,13 @@ InstallSecureBootHook(
 		return EFI_SUCCESS;
 
 	ASSERT(gBS != NULL);
+	if (gRT->GetVariable == NULL)
+		return EFI_NOT_FOUND;
 
 	mOriginalGetVariable = (EFI_GET_VARIABLE)SetServicePointer(&gRT->Hdr,
 																(VOID**)&gRT->GetVariable,
 																(VOID*)&HookedGetVariable);
 	mHookInstalled = TRUE;
-
-	if (mOriginalGetVariable == NULL)
-		return EFI_NOT_FOUND;
 
 	Print(L"Hooked gRT->GetVariable: 0x%p -> 0x%p\r\n", (VOID*)mOriginalGetVariable, (VOID*)&HookedGetVariable);
 	return EFI_SUCCESS;

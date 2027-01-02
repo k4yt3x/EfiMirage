@@ -38,6 +38,35 @@ EFIMIRAGE_DRIVER_PROTOCOL gEfiMirageDriverProtocol =
 	DriverConfigure
 };
 
+STATIC BOOLEAN mVersionProtocolInstalled = FALSE;
+STATIC BOOLEAN mDriverProtocolInstalled = FALSE;
+
+STATIC
+EFI_STATUS
+UninstallDriverProtocols(
+	VOID
+	)
+{
+	EFI_STATUS Status;
+	if (mDriverProtocolInstalled)
+	{
+		Status = gBS->UninstallProtocolInterface(gImageHandle, &gEfiMirageDriverProtocolGuid,
+				&gEfiMirageDriverProtocol);
+		if (EFI_ERROR(Status))
+			return Status;
+		mDriverProtocolInstalled = FALSE;
+	}
+	if (mVersionProtocolInstalled)
+	{
+		Status = gBS->UninstallProtocolInterface(gImageHandle,
+				&gEfiDriverSupportedEfiVersionProtocolGuid, &gEfiMirageSupportedEfiVersion);
+		if (EFI_ERROR(Status))
+			return Status;
+		mVersionProtocolInstalled = FALSE;
+	}
+	return EFI_SUCCESS;
+}
+
 //
 // GUID of the boot-service state variable the Windows-side client reads.
 //
@@ -110,7 +139,6 @@ SetVbsPolicyConfirmed(
 	IN BOOLEAN Confirmed
 	)
 {
-	// Always rewrite: the kernel patch stage adds flags after the policy is confirmed.
 	CONST BOOLEAN Previous = mVbsPolicyConfirmed;
 	mVbsPolicyConfirmed = Confirmed;
 	CONST EFI_STATUS Status = UpdateStateVariable();
@@ -203,7 +231,7 @@ SetServicePointer(
 	IN VOID *NewFunction
 	)
 {
-	if (ServiceTableFunction == NULL || NewFunction == NULL)
+	if (ServiceTableFunction == NULL || *ServiceTableFunction == NULL || NewFunction == NULL)
 		return NULL;
 
 	// If this is really needed after boot time at some point the CRC function is easy enough to reimplement
@@ -211,10 +239,9 @@ SetServicePointer(
 	ASSERT(gBS->CalculateCrc32 != NULL);
 
 	CONST EFI_TPL Tpl = gBS->RaiseTPL(TPL_HIGH_LEVEL); // Note: implies cli
-	CONST UINTN Cr0 = AsmReadCr0();
-	CONST BOOLEAN WpSet = (Cr0 & CR0_WP) != 0;
-	if (WpSet)
-		AsmWriteCr0(Cr0 & ~CR0_WP);
+	UINTN Cr0;
+	BOOLEAN CetEnabled;
+	BEGIN_WP_WRITE(Cr0, CetEnabled);
 
 	VOID* OriginalFunction = InterlockedCompareExchangePointer(ServiceTableFunction,
 																*ServiceTableFunction,
@@ -224,8 +251,7 @@ SetServicePointer(
 	ServiceTableHeader->CRC32 = 0;
 	gBS->CalculateCrc32((UINT8*)ServiceTableHeader, ServiceTableHeader->HeaderSize, &ServiceTableHeader->CRC32);
 
-	if (WpSet)
-		AsmWriteCr0(Cr0);
+	END_WP_WRITE(Cr0, CetEnabled);
 	gBS->RestoreTPL(Tpl);
 
 	return OriginalFunction;
@@ -251,13 +277,12 @@ HookedLoadImage(
 															NULL,
 															(VOID**)&EfiShellProtocol);
 	CHAR16* ImagePath = NULL;
-	if (!EFI_ERROR(EfiShellStatus))
+	if (DevicePath != NULL)
 	{
-		ImagePath = EfiShellProtocol->GetFilePathFromDevicePath(DevicePath);
-	}
-	if (ImagePath == NULL)
-	{
-		ImagePath = ConvertDevicePathToText(DevicePath, TRUE, TRUE);
+		if (!EFI_ERROR(EfiShellStatus) && EfiShellProtocol != NULL)
+			ImagePath = EfiShellProtocol->GetFilePathFromDevicePath(DevicePath);
+		if (ImagePath == NULL)
+			ImagePath = ConvertDevicePathToText(DevicePath, TRUE, TRUE);
 	}
 
 	// We only have a filename to go on at this point. We will determine the final 'is this bootmgfw.efi?' status after the image has been loaded
@@ -269,10 +294,11 @@ HookedLoadImage(
 	// Print what's being loaded or booted
 	CONST INT32 OriginalAttribute = SetConsoleTextColour(EFI_GREEN, FALSE);
 	Print(L"[HookedLoadImage] %S %S\r\n    (ParentImageHandle = %llx)\r\n",
-		(IsBoot ? L"Booting" : L"Loading"), ImagePath, (UINTN)ParentImageHandle);
+		(IsBoot ? L"Booting" : L"Loading"), ImagePath != NULL ? ImagePath : L"<memory image>", (UINTN)ParentImageHandle);
 	if (ImagePath != NULL)
 		FreePool(ImagePath);
-	RtlSleep(500);
+	if (IsBoot)
+		RtlSleep(500);
 
 	// Q: If we loaded bootmgfw.efi manually, is there any benefit to flipping BootPolicy to TRUE
 	// to make it look like the load request came straight from the boot manager?
@@ -310,7 +336,6 @@ HookedLoadImage(
 		{
 			// Determine the type of file we're loading
 			CONST INPUT_FILETYPE FileType = GetInputFileType(LoadedImage->ImageBase, LoadedImage->ImageSize);
-			ASSERT(FileType == Unknown || FileType == Bootmgr || FileType == BootmgfwEfi);
 
 			if (FileType == BootmgfwEfi)
 			{
@@ -321,10 +346,11 @@ HookedLoadImage(
 				// Print image info
 				PrintLoadedImageInfo(LoadedImage);
 
-				// Nuke it dot it
-				PatchBootManager(FileType,
+				CONST EFI_STATUS PatchStatus = PatchBootManager(FileType,
 								LoadedImage->ImageBase,
 								LoadedImage->ImageSize);
+				if (EFI_ERROR(PatchStatus))
+					gBootmgfwHandle = NULL;
 			}
 		}
 	}
@@ -382,6 +408,25 @@ IsSetVariableHookRequired(
 		gBootmgfwHandle != NULL && mWindowsBootActive;
 }
 
+BOOLEAN
+EFIAPI
+IsVbsPolicyHidden(
+	VOID
+	)
+{
+	return gDriverConfig.FakeVbs != 0 && mVbsPolicyConfirmed && mWindowsBootActive;
+}
+
+STATIC
+BOOLEAN
+EFIAPI
+IsGetVariableHookRequired(
+	VOID
+	)
+{
+	return gDriverConfig.FakeSecureBoot || IsVbsPolicyHidden();
+}
+
 //
 // Runtime Services SetVariable hook
 //
@@ -401,7 +446,7 @@ HookedSetVariable(
 	if (gEfiAtRuntime && gEfiGoneVirtual && IsSetVariableHookRequired() &&
 		VariableName != NULL && VariableName[0] != CHAR_NULL && VendorGuid != NULL &&
 		CompareGuid(VendorGuid, EFIMIRAGE_BACKDOOR_VARIABLE_GUID) &&
-		StrnCmp(VariableName, EFIMIRAGE_BACKDOOR_VARIABLE_NAME, (sizeof(EFIMIRAGE_BACKDOOR_VARIABLE_NAME) / sizeof(CHAR16)) - 1) == 0)
+		StrnCmp(VariableName, EFIMIRAGE_BACKDOOR_VARIABLE_NAME, sizeof(EFIMIRAGE_BACKDOOR_VARIABLE_NAME) / sizeof(CHAR16)) == 0)
 	{
 		// Yep. Do we have any data?
 		if (DataSize == 0 && Data == NULL)
@@ -421,6 +466,12 @@ HookedSetVariable(
 				BackdoorData->Size > 0 &&
 				(UINTN)BackdoorData->KernelAddress >= (UINTN)MM_SYSTEM_RANGE_START)
 			{
+				if (BackdoorData->Size > MAX_UINTN - (UINTN)BackdoorData->KernelAddress ||
+					(BackdoorData->Size != 1 && BackdoorData->Size != 2 &&
+					 BackdoorData->Size != 4 && BackdoorData->Size != 8 &&
+					 BackdoorData->u.UserBuffer == NULL))
+					return EFI_INVALID_PARAMETER;
+
 				// For scalars, copy user value to kernel memory and put the old value in BackdoorData->u.XXX
 				switch (BackdoorData->Size)
 				{
@@ -459,13 +510,10 @@ HookedSetVariable(
 					default:
 					{
 						// Arbitrary size memcpy
-						if (BackdoorData->u.UserBuffer != NULL)
-						{
-							if (BackdoorData->ReadOnly)
-								CopyWpMem(BackdoorData->u.UserBuffer, BackdoorData->KernelAddress, BackdoorData->Size);
-							else
-								CopyWpMem(BackdoorData->KernelAddress, BackdoorData->u.UserBuffer, BackdoorData->Size);
-						}
+						if (BackdoorData->ReadOnly)
+							CopyWpMem(BackdoorData->u.UserBuffer, BackdoorData->KernelAddress, BackdoorData->Size);
+						else
+							CopyWpMem(BackdoorData->KernelAddress, BackdoorData->u.UserBuffer, BackdoorData->Size);
 						break;
 					}
 				}
@@ -554,21 +602,17 @@ ExitBootServicesEvent(
 		mOriginalSetVariable = NULL;
 	}
 
-	// Same symmetry for GetVariable: it is only worth keeping while emulation is on.
-	if (!gDriverConfig.FakeSecureBoot)
+	// Both Secure Boot emulation and VBS-policy hiding use the GetVariable hook.
+	CONST BOOLEAN KeepGetVariableHook = IsGetVariableHookRequired();
+	if (!KeepGetVariableHook)
 		UninstallSecureBootHook();
 
-	// Tear down everything else only when no runtime hook is left to serve. Otherwise the driver must stay
-	// linked as /SUBSYSTEM:EFI_RUNTIME_DRIVER and its image mapped for the lifetime of the call.
-	if (!KeepSetVariableHook && !gDriverConfig.FakeSecureBoot)
+	// Keep the driver mapped and the virtual-address notification alive for either runtime hook.
+	if (!KeepSetVariableHook && !KeepGetVariableHook)
 	{
-		// Uninstall our installed driver protocols
-		gBS->UninstallMultipleProtocolInterfaces(gImageHandle,
-												&gEfiMirageDriverProtocolGuid,
-												&gEfiMirageDriverProtocol,
-												&gEfiDriverSupportedEfiVersionProtocolGuid,
-												&gEfiMirageSupportedEfiVersion,
-												NULL);
+		CONST EFI_STATUS ProtocolStatus = UninstallDriverProtocols();
+		if (EFI_ERROR(ProtocolStatus))
+			Print(L"WARNING: could not unregister driver protocols (%r). Reboot before retrying.\r\n", ProtocolStatus);
 
 		// Unregister SetVirtualAddressMap() notification
 		if (gEfiVirtualNotifyEvent != NULL)
@@ -636,7 +680,7 @@ DriverConfigure(
 	if (ConfigurationData->Version != EFIMIRAGE_CONFIGURATION_DATA_VERSION)
 	{
 		Print(L"Configuration data version mismatch: got %u, expected %u.\r\n",
-			(UINTN)ConfigurationData->Version, (UINTN)EFIMIRAGE_CONFIGURATION_DATA_VERSION);
+			ConfigurationData->Version, (UINT32)EFIMIRAGE_CONFIGURATION_DATA_VERSION);
 		return EFI_INCOMPATIBLE_VERSION;
 	}
 
@@ -649,25 +693,29 @@ DriverConfigure(
 	if (ConfigurationData->FakeVbs > 2)
 		return EFI_INVALID_PARAMETER;
 
-	if (ConfigurationData->FakeDma > 1)
+	if (ConfigurationData->FakeDma > 1 || ConfigurationData->WaitForKeyPress > 1 ||
+		ConfigurationData->FakeSecureBoot > 1 || ConfigurationData->Reserved[0] != 0 ||
+		ConfigurationData->Reserved[1] != 0)
 		return EFI_INVALID_PARAMETER;
 
+	CONST EFIMIRAGE_CONFIGURATION_DATA Previous = gDriverConfig;
 	gDriverConfig = *ConfigurationData;
-
-	Print(L"Configuration data accepted: DSE bypass %u, wait for keypress %u, fake Secure Boot %u, fake VBS %u, fake DMA %u.\r\n\r\n",
-		(UINTN)gDriverConfig.DseBypassMethod,
-		(UINTN)gDriverConfig.WaitForKeyPress,
-		(UINTN)gDriverConfig.FakeSecureBoot,
-		(UINTN)gDriverConfig.FakeVbs,
-		(UINTN)gDriverConfig.FakeDma);
-
 	CONST EFI_STATUS StateStatus = UpdateStateVariable();
 	if (EFI_ERROR(StateStatus))
 	{
-		Print(L"WARNING: failed to record emulation state: %llx (%r)\r\n", StateStatus, StateStatus);
-		ClearVbsPolicyOrReset();
+		gDriverConfig = Previous;
+		Print(L"Configuration rejected: failed to record emulation state (%r).\r\n", StateStatus);
+		if (HasTrustedVbsFlag())
+			ClearVbsPolicyOrReset();
+		return StateStatus;
 	}
 
+	Print(L"Configuration data accepted: DSE bypass %u, wait for keypress %u, fake Secure Boot %u, fake VBS %u, fake DMA %u.\r\n\r\n",
+		(UINT32)gDriverConfig.DseBypassMethod,
+		(UINT32)gDriverConfig.WaitForKeyPress,
+		(UINT32)gDriverConfig.FakeSecureBoot,
+		(UINT32)gDriverConfig.FakeVbs,
+		(UINT32)gDriverConfig.FakeDma);
 	return EFI_SUCCESS;
 }
 
@@ -697,13 +745,9 @@ EfiMirageUnload(
 		return StateStatus;
 	}
 
-	// Uninstall our installed driver protocols
-	gBS->UninstallMultipleProtocolInterfaces(gImageHandle,
-											&gEfiMirageDriverProtocolGuid,
-											&gEfiMirageDriverProtocol,
-											&gEfiDriverSupportedEfiVersionProtocolGuid,
-											&gEfiMirageSupportedEfiVersion,
-											NULL);
+	CONST EFI_STATUS ProtocolStatus = UninstallDriverProtocols();
+	if (EFI_ERROR(ProtocolStatus))
+		return ProtocolStatus;
 
 	// Unregister SetVirtualAddressMap() notification
 	if (gEfiVirtualNotifyEvent != NULL)
@@ -768,6 +812,13 @@ EfiMirageInitialize(
 		return EFI_ALREADY_STARTED;
 	}
 
+	if (gBS->LoadImage == NULL || gBS->StartImage == NULL ||
+		gRT->SetVariable == NULL || gRT->GetVariable == NULL)
+	{
+		Print(L"A required firmware image or variable service is unavailable; driver not installed.\r\n");
+		return EFI_UNSUPPORTED;
+	}
+
 	//
 	// Install supported EFI version protocol
 	//
@@ -780,6 +831,7 @@ EfiMirageInitialize(
 		Print(L"Failed to install EFI Driver Supported Version protocol. Error: %llx (%r)\r\n", Status, Status);
 		return Status;
 	}
+	mVersionProtocolInstalled = TRUE;
 
 	//
 	// Query the console input handle for the Simple Text Input Ex protocol
@@ -795,6 +847,7 @@ EfiMirageInitialize(
 											&gEfiMirageDriverProtocol);
 	if (EFI_ERROR(Status))
 		goto Exit;
+	mDriverProtocolInstalled = TRUE;
 
 	//
 	// Clear screen and print header
@@ -884,9 +937,14 @@ Exit:
 	{
 		Print(L"\r\nEfiMirageDxe initialization failed with status %llx (%r)\r\n", Status, Status);
 
-		// Because we do not use the driver binding protocol, recovering from a failed load is simple.
-		// We can just call the unload function, which will only unload that which was actually installed.
-		EfiMirageUnload(gImageHandle);
+		CONST EFI_STATUS CleanupStatus = EfiMirageUnload(gImageHandle);
+		if (EFI_ERROR(CleanupStatus))
+		{
+			// Firmware would free this image even though a service table might still point into it.
+			Print(L"Cannot safely unload failed driver initialization (%r). Rebooting.\r\n", CleanupStatus);
+			gRT->ResetSystem(EfiResetCold, CleanupStatus, 0, NULL);
+			for (;;) { }
+		}
 	}
 	return Status;
 }
